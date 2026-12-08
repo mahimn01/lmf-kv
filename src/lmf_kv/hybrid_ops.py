@@ -1,10 +1,14 @@
-"""Vectorized RoPE key relocation and right-affine GatedDeltaNet page operators."""
+"""Vectorized RoPE key relocation and dense/compressed right-affine GatedDeltaNet page operators."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 import mlx.core as mx
+import numpy as np
+
+GdnStorageMode = Literal["dense", "lowrank_int8", "scalar_int8"]
 
 
 def rope_shift_keys(
@@ -17,7 +21,7 @@ def rope_shift_keys(
     """Apply exact orthogonal RoPE position shift ``R(p + delta_pos) = R_shift(delta_pos) R(p)``.
 
     Works on arbitrary leading batch/layer dimensions ``[..., seq_len, head_dim]``
-    for non-traditional split-half RoPE (as used in Qwen3.5 / Qwen3-Next / Llama),
+    for non-traditional split-half RoPE (as used in Qwen3, Qwen3.5, Qwen3-Next, Llama),
     supporting positive, zero, and negative ``delta_pos``.
     """
     if delta_pos == 0:
@@ -31,7 +35,6 @@ def rope_shift_keys(
     cos_a = mx.cos(angles)
     sin_a = mx.sin(angles)
 
-    # Broadcast cos_a and sin_a across all leading axes [..., half]
     expand_shape = (1,) * (keys.ndim - 1) + (half,)
     cos_a = cos_a.reshape(expand_shape)
     sin_a = sin_a.reshape(expand_shape)
@@ -48,27 +51,196 @@ def rope_shift_keys(
     return rotated
 
 
+def quantize_int8_per_row(x: mx.array) -> tuple[mx.array, mx.array]:
+    """Symmetric per-row int8 quantization returning ``(q_int8, scale_fp16)``."""
+    xf = x.astype(mx.float32)
+    amax = mx.max(mx.abs(xf), axis=-1, keepdims=True)
+    scale = mx.maximum(amax / 127.0, 1e-8).astype(mx.float16)
+    q = mx.clip(mx.round(xf / scale.astype(mx.float32)), -127.0, 127.0).astype(mx.int8)
+    return q, scale
+
+
+def dequantize_int8_per_row(q: mx.array, scale: mx.array) -> mx.array:
+    """Dequantize ``(q_int8, scale_fp16)`` back to ``float32``."""
+    return q.astype(mx.float32) * scale.astype(mx.float32)
+
+
+@dataclass(frozen=True)
+class CompressedGdnPage:
+    """Compressed residual-delta GatedDeltaNet page transport ``S_tilde + (S_in - S_prev) P``.
+
+    Stores:
+      - ``s_exit_q``, ``s_exit_scale``: symmetric per-row int8 exit state ``S_tilde_p``
+        of shape ``[L_lin, 1, H_v, D_v, D_k]`` (~12.78 MB vs 50.33 MB dense ``(P, U)``).
+      - ``gamma``: per-head scalar trace decay ``tr(P_h) / D_k`` in ``float16``
+        of shape ``[N_heads]`` (1.5 KB), zeroed on fast-decay heads where ``||P_h||_F/sqrt(D_k) < tau``.
+      - Optional rank-``r`` int8 factors ``(act_idx, L_q, L_scale, R_q, R_scale)`` for
+        ``Delta P_h = P_h - gamma_h I`` on active slow-decay heads only (~1.4 MB at ``r=16``).
+    """
+
+    mode: Literal["lowrank_int8", "scalar_int8"]
+    s_exit_q: mx.array
+    s_exit_scale: mx.array
+    gamma: mx.array  # [N_heads] float16
+    act_idx: mx.array | None = None  # [K_act] int32 (sorted ascending)
+    act_idx_tuple: tuple[int, ...] = ()
+    l_q: mx.array | None = None  # [K_act, D_k, r] int8
+    l_scale: mx.array | None = None  # [K_act, D_k, 1] float16
+    r_q: mx.array | None = None  # [K_act, r, D_k] int8
+    r_scale: mx.array | None = None  # [K_act, r, 1] float16
+
+    @property
+    def nbytes(self) -> int:
+        total = int(self.s_exit_q.nbytes + self.s_exit_scale.nbytes + self.gamma.nbytes)
+        if self.act_idx is not None:
+            assert (
+                self.l_q is not None
+                and self.l_scale is not None
+                and self.r_q is not None
+                and self.r_scale is not None
+            )
+            total += int(
+                self.act_idx.nbytes
+                + self.l_q.nbytes
+                + self.l_scale.nbytes
+                + self.r_q.nbytes
+                + self.r_scale.nbytes
+            )
+        return total
+
+    def dequant_s_exit(self, n_layers: int | None = None) -> mx.array:
+        if n_layers is not None:
+            return dequantize_int8_per_row(
+                self.s_exit_q[:n_layers], self.s_exit_scale[:n_layers]
+            )
+        return dequantize_int8_per_row(self.s_exit_q, self.s_exit_scale)
+
+    @classmethod
+    def from_dense(
+        cls,
+        s_exit: mx.array,
+        gdn_P: mx.array,
+        *,
+        mode: Literal["lowrank_int8", "scalar_int8"] = "lowrank_int8",
+        rank: int = 16,
+        active_threshold: float = 0.01,
+    ) -> CompressedGdnPage:
+        s_q, s_sc = quantize_int8_per_row(s_exit)
+        l_lin, _, h_v, d_k, _ = gdn_P.shape
+        n_heads = l_lin * h_v
+        p_np = np.array(gdn_P.astype(mx.float32)).reshape(n_heads, d_k, d_k)
+        rms = np.linalg.norm(p_np, axis=(-2, -1)) / np.sqrt(float(d_k))
+        gammas = np.trace(p_np, axis1=-2, axis2=-1) / float(d_k)
+        active_mask = rms >= active_threshold
+        gammas_masked = np.where(active_mask, gammas, 0.0).astype(np.float16)
+        gamma_mx = mx.array(gammas_masked)
+
+        if mode == "scalar_int8" or not np.any(active_mask):
+            mx.eval(s_q, s_sc, gamma_mx)
+            return cls(
+                mode=mode,
+                s_exit_q=s_q,
+                s_exit_scale=s_sc,
+                gamma=gamma_mx,
+            )
+
+        act_indices = np.nonzero(active_mask)[0].astype(np.int32)
+        p_act = p_np[act_indices]
+        g_act = gammas[act_indices][:, None, None]
+        delta = p_act - g_act * np.eye(d_k, dtype=np.float32)[None, :, :]
+        r_eff = min(rank, d_k)
+        u_svd, s_svd, vt_svd = np.linalg.svd(delta, full_matrices=False)
+        sqrt_s = np.sqrt(np.maximum(s_svd[:, :r_eff], 0.0))
+        l_fac = u_svd[:, :, :r_eff] * sqrt_s[:, None, :]  # [K_act, D_k, r]
+        r_fac = sqrt_s[:, :, None] * vt_svd[:, :r_eff, :]  # [K_act, r, D_k]
+
+        l_q, l_sc = quantize_int8_per_row(mx.array(l_fac))
+        r_q, r_sc = quantize_int8_per_row(mx.array(r_fac))
+        act_mx = mx.array(act_indices)
+        act_tup = tuple(int(x) for x in act_indices)
+        mx.eval(s_q, s_sc, gamma_mx, act_mx, l_q, l_sc, r_q, r_sc)
+        return cls(
+            mode="lowrank_int8",
+            s_exit_q=s_q,
+            s_exit_scale=s_sc,
+            gamma=gamma_mx,
+            act_idx=act_mx,
+            act_idx_tuple=act_tup,
+            l_q=l_q,
+            l_scale=l_sc,
+            r_q=r_q,
+            r_scale=r_sc,
+        )
+
+    def apply(
+        self,
+        state_stack: mx.array,
+        s_prev_tilde: mx.array,
+        *,
+        use_propagator: bool = True,
+        n_layers: int | None = None,
+    ) -> tuple[mx.array, mx.array]:
+        """Advance ``state_stack`` and return ``(new_state, dequantized_s_tilde)`` in one pass."""
+        import bisect
+
+        s_tilde = self.dequant_s_exit(n_layers=n_layers)
+        if not use_propagator:
+            return s_tilde, s_tilde
+
+        l_lin, _, h_v, d_v, d_k = s_tilde.shape
+        n_h = l_lin * h_v
+        delta_s = (
+            state_stack[:l_lin].astype(mx.float32)
+            - s_prev_tilde[:l_lin].astype(mx.float32)
+        ).reshape(n_h, d_v, d_k)
+        g_vec = self.gamma[:n_h].astype(mx.float32)[:, None, None]
+        out = s_tilde.reshape(n_h, d_v, d_k) + delta_s * g_vec
+
+        if (
+            self.mode == "lowrank_int8"
+            and self.act_idx is not None
+            and self.l_q is not None
+            and self.l_scale is not None
+            and self.r_q is not None
+            and self.r_scale is not None
+        ):
+            if n_layers is None:
+                k_keep = len(self.act_idx_tuple)
+            else:
+                k_keep = bisect.bisect_left(self.act_idx_tuple, n_h)
+            if k_keep > 0:
+                act = self.act_idx[:k_keep]
+                lq = self.l_q[:k_keep]
+                lsc = self.l_scale[:k_keep]
+                rq = self.r_q[:k_keep]
+                rsc = self.r_scale[:k_keep]
+                d_act = delta_s[act]  # [K_act, D_v, D_k]
+                l_mat = dequantize_int8_per_row(lq, lsc)  # [K_act, D_k, r]
+                r_mat = dequantize_int8_per_row(rq, rsc)  # [K_act, r, D_k]
+                corr = (d_act @ l_mat) @ r_mat
+                out = out.at[act].add(corr)
+
+        return out.reshape(l_lin, 1, h_v, d_v, d_k), s_tilde
+
+
 @dataclass(frozen=True)
 class CompiledHybridPage:
-    """256-token compiled page stacked across all linear and full-attention layers.
+    """Compiled page stacked across all linear and full-attention layers.
 
-    Shapes:
-      - ``tokens``:      tuple of token IDs in this page (length ``L_p <= 256``)
-      - ``orig_offset``: canonical position offset at which ``keys`` were RoPE-encoded
-      - ``keys``:        ``[L_attn, 1, H_kv, L_p, D_head]`` (model dtype, e.g. bfloat16)
-      - ``values``:      ``[L_attn, 1, H_kv, L_p, D_head]``
-      - ``gdn_P``:       ``[L_lin, 1, H_v, D_k, D_k]`` (bfloat16 or float32 propagator)
-      - ``gdn_U``:       ``[L_lin, 1, H_v, D_v, D_k]`` (bfloat16 or float32 innovation)
-      - ``conv_tail``:   ``[L_lin, 1, kernel - 1, conv_dim]``
+    Supports pure-Transformer models (``gdn_P is None``) as well as hybrid GDN models
+    with either dense ``(gdn_P, gdn_U)`` or ``CompressedGdnPage`` storage.
     """
 
     tokens: tuple[int, ...]
     orig_offset: int
     keys: mx.array
     values: mx.array
-    gdn_P: mx.array
-    gdn_U: mx.array
-    conv_tail: mx.array
+    doc_tok_start: int = 0
+    doc_tok_end: int = 0
+    gdn_P: mx.array | None = None
+    gdn_U: mx.array | None = None
+    conv_tail: mx.array | None = None
+    compressed_gdn: CompressedGdnPage | None = None
 
     @property
     def num_tokens(self) -> int:
@@ -80,7 +252,12 @@ class CompiledHybridPage:
 
     @property
     def gdn_nbytes(self) -> int:
-        return int(self.gdn_P.nbytes + self.gdn_U.nbytes + self.conv_tail.nbytes)
+        conv_b = int(self.conv_tail.nbytes) if self.conv_tail is not None else 0
+        if self.compressed_gdn is not None:
+            return self.compressed_gdn.nbytes + conv_b
+        p_b = int(self.gdn_P.nbytes) if self.gdn_P is not None else 0
+        u_b = int(self.gdn_U.nbytes) if self.gdn_U is not None else 0
+        return p_b + u_b + conv_b
 
     @property
     def nbytes(self) -> int:
@@ -89,7 +266,7 @@ class CompiledHybridPage:
 
 @dataclass(frozen=True)
 class CompiledDocumentArtifact:
-    """Tier-1 single-document compiled hybrid pages + exact position-0 terminal snapshot."""
+    """Tier-1 single-document compiled pages + position-0 terminal snapshot."""
 
     doc_id: str
     version: int
@@ -97,22 +274,33 @@ class CompiledDocumentArtifact:
     tokens: tuple[int, ...]
     sys_len: int
     pages: tuple[CompiledHybridPage, ...]
-    # Terminal state when placed immediately after the shared system prefix (delta=0):
     first_pos_keys: mx.array  # [L_attn, 1, H_kv, L_doc, D_head]
     first_pos_values: mx.array  # [L_attn, 1, H_kv, L_doc, D_head]
-    first_pos_gdn_S: mx.array  # [L_lin, 1, H_v, D_v, D_k] float32
-    first_pos_conv: mx.array  # [L_lin, 1, kernel - 1, conv_dim]
+    first_pos_gdn_S: mx.array | None = None  # [L_lin, 1, H_v, D_v, D_k]
+    first_pos_conv: mx.array | None = None  # [L_lin, 1, kernel - 1, conv_dim]
 
     @property
     def num_tokens(self) -> int:
         return len(self.tokens)
 
     @property
-    def nbytes(self) -> int:
-        # Pages already store the position-0 KV; count unique page storage + terminal GDN.
-        return sum(p.nbytes for p in self.pages) + int(
-            self.first_pos_gdn_S.nbytes + self.first_pos_conv.nbytes
+    def kv_nbytes(self) -> int:
+        return int(self.first_pos_keys.nbytes + self.first_pos_values.nbytes)
+
+    @property
+    def gdn_nbytes(self) -> int:
+        page_gdn = sum(p.gdn_nbytes for p in self.pages)
+        # In compressed mode, first_pos_gdn_S is reconstructed from pages[-1].compressed_gdn!
+        if self.pages and self.pages[-1].compressed_gdn is not None:
+            return page_gdn
+        term_s = (
+            int(self.first_pos_gdn_S.nbytes) if self.first_pos_gdn_S is not None else 0
         )
+        return page_gdn + term_s
+
+    @property
+    def nbytes(self) -> int:
+        return self.kv_nbytes + self.gdn_nbytes
 
 
 def apply_affine_gdn_step(
@@ -124,8 +312,8 @@ def apply_affine_gdn_step(
 ) -> mx.array:
     """Advance stacked GatedDeltaNet states ``[L_lin, 1, H_v, D_v, D_k]`` in float32.
 
-    Computes ``S_out = S_in @ P + U`` across all 24 linear layers in a single batched GEMM.
-    When ``use_propagator=False`` (ablation ``LMF-KV-NoGDNProp``), drops ``S_in @ P``.
+    Computes within-layer frozen-projection transport ``S_out = S_in @ P + U``.
+    When ``use_propagator=False``, drops ``S_in @ P`` and resets to ``U``.
     """
     u_f32 = gdn_U.astype(mx.float32)
     if not use_propagator:
@@ -134,17 +322,59 @@ def apply_affine_gdn_step(
     return (state_stack.astype(mx.float32) @ p_f32) + u_f32
 
 
+def advance_page_gdn(
+    state_stack: mx.array,
+    page: CompiledHybridPage,
+    s_prev_tilde: mx.array,
+    *,
+    use_propagator: bool = True,
+    n_layers: int | None = None,
+) -> tuple[mx.array, mx.array]:
+    """Advance ``state_stack`` across ``page`` using either compressed or dense storage.
+
+    Returns ``(new_state_stack, this_page_s_tilde)`` so sequential pages chain ``s_prev_tilde``.
+    """
+    if page.compressed_gdn is not None:
+        return page.compressed_gdn.apply(
+            state_stack,
+            s_prev_tilde,
+            use_propagator=use_propagator,
+            n_layers=n_layers,
+        )
+
+    assert page.gdn_P is not None and page.gdn_U is not None
+    p_sub = page.gdn_P[:n_layers] if n_layers is not None else page.gdn_P
+    u_sub = page.gdn_U[:n_layers] if n_layers is not None else page.gdn_U
+    s_tilde = apply_affine_gdn_step(
+        s_prev_tilde[:n_layers] if n_layers is not None else s_prev_tilde,
+        p_sub,
+        u_sub,
+        use_propagator=True,
+    )
+    if not use_propagator:
+        # Static compiled exit state (resets incoming cross-doc memory to compiled state)
+        return s_tilde, s_tilde
+    out = apply_affine_gdn_step(state_stack, p_sub, u_sub, use_propagator=True)
+    return out, s_tilde
+
+
 def compose_affine_gdn_span(
     pages: list[CompiledHybridPage],
     *,
     use_propagator: bool = True,
 ) -> tuple[mx.array, mx.array, mx.array]:
-    """Associatively fold ``(P_1, U_1), ..., (P_m, U_m)`` into ``(P_span, U_span, conv_last)``."""
+    """Associatively fold dense ``(P_1, U_1), ..., (P_m, U_m)`` into ``(P_span, U_span, conv_last)``."""
     if not pages:
         raise ValueError("Cannot compose an empty page span.")
+    assert (
+        pages[0].gdn_P is not None
+        and pages[0].gdn_U is not None
+        and pages[-1].conv_tail is not None
+    )
     p_acc = pages[0].gdn_P.astype(mx.float32)
     u_acc = pages[0].gdn_U.astype(mx.float32)
     for page in pages[1:]:
+        assert page.gdn_P is not None and page.gdn_U is not None
         p_next = page.gdn_P.astype(mx.float32)
         u_next = page.gdn_U.astype(mx.float32)
         if use_propagator:

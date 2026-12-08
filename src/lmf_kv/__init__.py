@@ -1,4 +1,4 @@
-"""LMF-KV: Permission-Factored Paged KV and Affine Recurrent State Composition."""
+"""LMF-KV: Modular Hybrid KV and Compressed Affine GatedDeltaNet Composition."""
 
 from .acl import (
     AclChange,
@@ -18,10 +18,14 @@ from .engine import (
     QueryOutcome,
     StoredDocument,
     measure_layerwise_kv_drift,
+    measure_spatial_and_layerwise_kv_drift,
 )
 from .hybrid_ops import (
     CompiledDocumentArtifact,
     CompiledHybridPage,
+    CompressedGdnPage,
+    GdnStorageMode,
+    advance_page_gdn,
     apply_affine_gdn_step,
     compose_affine_gdn_span,
     rope_shift_keys,
@@ -35,8 +39,10 @@ __all__ = [
     "Clock",
     "CompiledDocumentArtifact",
     "CompiledHybridPage",
+    "CompressedGdnPage",
     "CowPagedKvPool",
     "EngineStats",
+    "GdnStorageMode",
     "InMemoryAcl",
     "LeaseAuthorizer",
     "LinkMode",
@@ -49,8 +55,10 @@ __all__ = [
     "Refused",
     "SequenceBranch",
     "StoredDocument",
+    "advance_page_gdn",
     "apply_affine_gdn_step",
     "compose_affine_gdn_span",
     "measure_layerwise_kv_drift",
+    "measure_spatial_and_layerwise_kv_drift",
     "rope_shift_keys",
 ]

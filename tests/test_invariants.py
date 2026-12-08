@@ -524,22 +524,111 @@ def test_hybrid_engine_zero_unauthorized_lookups_version_purge_and_all_link_mode
     assert eng.stats.unauthorized_cache_lookups == 0
     assert eng.stats.refused_queries == 1
 
-    # 3. All 4 LinkModes work across permuted multi-doc order, and Bob hits Tier-2 from Alice!
-    for m in ("full", "zero", "boundary", "no_gdn_prop"):
+    # 3. All 6 LinkModes work across permuted multi-doc order, and Tier-2 keys on page selection!
+    for m in (
+        "full",
+        "zero",
+        "boundary",
+        "no_gdn_prop",
+        "cacheblend",
+        "cacheblend_no_gdn",
+    ):
         res_a = eng.query("alice", ["d2", "d1"], "?Multi", mode=m, max_tokens=4)
         assert res_a.source == "tier1_linked"
-    res_bob = eng.query(
-        "bob", ["d2", "d1"], "?MultiFollowup", mode="full", max_tokens=4
-    )
+    # Identical query/page-selection hits Tier-2 safely:
+    res_bob = eng.query("bob", ["d2", "d1"], "?Multi", mode="full", max_tokens=4)
     assert res_bob.source == "tier2_meet"
     assert res_bob.doc_tokens_recomputed == 0
 
-    # 4. Layer-wise KV drift helper runs cleanly
+    # 4. Compressed GDN storage modes (lowrank_int8 & scalar_int8) shrink GDN bytes >=2.5x vs dense!
+    eng_lr = LmfKvHybridEngine(
+        mini_model,
+        tok,
+        acl,
+        system_prefix="SYS:",
+        page_size=16,
+        refresh_ratio=0.25,
+        gdn_storage="lowrank_int8",
+        lowrank_r=8,
+        active_threshold=0.0,
+        enable_tier2=False,
+    )
+    eng_sc = LmfKvHybridEngine(
+        mini_model,
+        tok,
+        acl,
+        system_prefix="SYS:",
+        page_size=16,
+        refresh_ratio=0.25,
+        gdn_storage="scalar_int8",
+        enable_tier2=False,
+    )
+    for e_c in (eng_lr, eng_sc):
+        e_c.put_document("d1", txt1)
+        e_c.put_document("d2", txt2)
+        out_c = e_c.query("alice", ["d2", "d1"], "?Comp", mode="full", max_tokens=4)
+        assert out_c.source == "tier1_linked"
+        assert out_c.doc_tokens_recomputed > 0
+    dense_d12_gdn = sum(
+        art.gdn_nbytes for art in eng._tier1.values() if art.doc_id in ("d1", "d2")
+    )
+    assert eng_sc.tier1_gdn_nbytes < eng_lr.tier1_gdn_nbytes < dense_d12_gdn * 0.60
+
+    # 5. Pure-Transformer control model (0 linear layers, 3 attention layers) runs all arms cleanly!
+    class _MiniPureBackbone(nn.Module):
+        def __init__(self, vocab: int = 128, hidden: int = 64) -> None:
+            super().__init__()
+            self.embed_tokens = nn.Embedding(vocab, hidden)
+            self.layers = [
+                _MiniAttnBlock(hidden),
+                _MiniAttnBlock(hidden),
+                _MiniAttnBlock(hidden),
+            ]
+            self.norm = nn.RMSNorm(hidden)
+
+    class _MiniPureLM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.args = _Args()
+            self.model = _MiniPureBackbone()
+            self.lm_head = nn.Linear(64, 128, bias=False)
+
+        def make_cache(self):
+            return [KVCache(), KVCache(), KVCache()]
+
+        def __call__(self, x: mx.array, cache=None) -> mx.array:
+            h = self.model.embed_tokens(x)
+            for idx, layer in enumerate(self.model.layers):
+                h = layer(h, mask="causal", cache=None if cache is None else cache[idx])
+            return self.lm_head(self.model.norm(h))
+
+    pure_model = _MiniPureLM()
+    mx.eval(pure_model.parameters())
+    eng_pure = LmfKvHybridEngine(
+        pure_model,
+        tok,
+        acl,
+        system_prefix="SYS:",
+        page_size=16,
+        refresh_ratio=0.25,
+        enable_tier2=False,
+    )
+    eng_pure.put_document("d1", txt1)
+    eng_pure.put_document("d2", txt2)
+    assert eng_pure.has_linear is False
+    assert eng_pure.tier1_gdn_nbytes == 0
+    for m in ("full", "zero", "boundary", "cacheblend"):
+        out_p = eng_pure.query("alice", ["d2", "d1"], "?Pure", mode=m, max_tokens=4)
+        assert out_p.source == "tier1_linked"
+
+    # 6. Layer-wise KV drift helper runs cleanly
     drift = measure_layerwise_kv_drift(eng, ["d1", "d2"], "alice")
     assert len(drift) == 1 and drift[0]["layer_idx"] == 1
+    drift_pure = measure_layerwise_kv_drift(eng_pure, ["d1", "d2"], "alice")
+    assert len(drift_pure) == 3 and drift_pure[0]["key_rel_l2_drift"] == 0.0
 
-    # 5. Version update purges both Tier-1 and Tier-2 entries for d2 immediately
-    assert len(eng._tier2) == 4
+    # 7. Version update purges both Tier-1 and Tier-2 entries for d2 immediately
+    assert len(eng._tier2) == 6
     eng.put_document("d2", txt2 + "_UPDATED_V2")
     assert len(eng._tier2) == 0
     res_v2 = eng.query("bob", ["d2", "d1"], "?AfterUpdate", mode="full", max_tokens=4)

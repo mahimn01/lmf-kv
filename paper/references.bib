@@ -1,13 +1,3 @@
-@article{denning1976lattice,
-  author    = {Dorothy E. Denning},
-  title     = {A Lattice Model of Secure Information Flow},
-  journal   = {Communications of the ACM},
-  volume    = {19},
-  number    = {5},
-  pages     = {236--243},
-  year      = {1976}
-}
-
 @inproceedings{kwon2023pagedattention,
   author    = {Woosuk Kwon and Zhuohan Li and Siyuan Zhuang and Ying Sheng and Lianmin Zheng and Cody Hao Yu and Joseph E. Gonzalez and Hao Zhang and Ion Stoica},
   title     = {Efficient Memory Management for Large Language Model Serving with {PagedAttention}},
@@ -23,46 +13,33 @@
   year      = {2024}
 }
 
+@inproceedings{pan2025marconi,
+  author    = {Rui Pan and Zhuang Wang and Zhen Jia and Can Karakus and Luca Zancato and Tri Dao and Yida Wang and Ravi Netravali},
+  title     = {Marconi: Prefix Caching for the Era of Hybrid {LLMs}},
+  booktitle = {Proceedings of Machine Learning and Systems (MLSys)},
+  year      = {2025}
+}
+
 @inproceedings{yao2025cacheblend,
   author    = {Jiayi Yao and Hanchen Li and Yuhan Liu and Siddhant Ray and Yihua Cheng and Qizheng Zhang and Kuntai Du and Shan Lu and Junchen Jiang},
   title     = {{CacheBlend}: Fast Large Language Model Serving for {RAG} with Cached Knowledge Fusion},
   booktitle = {Proceedings of the Twentieth European Conference on Computer Systems (EuroSys)},
-  year      = {2025}
+  year      = {2025},
+  doi       = {10.1145/3689031.3696098}
 }
 
 @inproceedings{hu2025epic,
-  author    = {Junhao Hu and Wenrui Huang and Weidong Wang and Haoyi Wang and Tiancheng Hu and Qizheng Zhang and Yuhan Liu and Junchen Jiang},
-  title     = {{EPIC}: Efficient Position-Independent Context Caching for Serving Large Language Models},
+  author    = {Junhao Hu and Wenrui Huang and Weidong Wang and Haoyi Wang and Tiancheng Hu and Qin Zhang and Hao Feng and Xusheng Chen and Yizhou Shan and Tao Xie},
+  title     = {{EPIC}: Efficient Position-Independent Caching for Serving Large Language Models},
   booktitle = {Proceedings of the 42nd International Conference on Machine Learning (ICML)},
   year      = {2025}
 }
 
-@inproceedings{wu2025promptpeek,
-  author    = {Zhenyu Wu and others},
-  title     = {{I Know What You Asked}: Prompt Leakage via {KV}-Cache Sharing in Multi-Tenant {LLM} Serving},
-  booktitle = {Network and Distributed System Security Symposium (NDSS)},
-  year      = {2025}
-}
-
-@inproceedings{zheng2025inputsnatch,
-  author    = {Xinyao Zheng and others},
-  title     = {{InputSnatch}: Stealing Input in {LLM} Services via Timing Side-Channel Attacks},
-  booktitle = {34th USENIX Security Symposium (USENIX Security)},
-  year      = {2025}
-}
-
-@article{addagada2026kvgov,
-  author    = {Sai Addagada and others},
-  title     = {{KVGov}: Access-Controlled Key-Value Cache Governance for Multi-Tenant {LLM} Inference},
-  journal   = {arXiv preprint},
+@article{wang2026fusionrag,
+  author    = {Jiahao Wang and Weiyu Xie and Mingxing Zhang and Boxing Zhang and Jianwei Dong and Yuening Zhu and Chen Lin and Jinqi Tang and Yaochen Han and Zhiyuan Ai and Xianglin Chen and Yongwei Wu and Congfeng Jiang},
+  title     = {From Prefix Cache to Fusion {RAG} Cache: Accelerating {LLM} Inference in Retrieval-Augmented Generation},
+  journal   = {arXiv preprint arXiv:2601.12904},
   year      = {2026}
-}
-
-@article{safekv2025,
-  author    = {Yuxuan Chen and others},
-  title     = {{SafeKV}: Selective Privacy-Preserving Prefix Caching for Shared {LLM} Serving},
-  journal   = {arXiv preprint},
-  year      = {2025}
 }
 
 @inproceedings{yang2025gateddeltanet,
@@ -81,23 +58,71 @@
   year      = {2024}
 }
 
+@article{trivedi2022musique,
+  author    = {Harsh Trivedi and Niranjan Balasubramanian and Tushar Khot and Ashish Sabharwal},
+  title     = {{MuSiQue}: Multihop Questions via Single-hop Question Composition},
+  journal   = {Transactions of the Association for Computational Linguistics},
+  volume    = {10},
+  pages     = {539--554},
+  year      = {2022},
+  doi       = {10.1162/tacl_a_00475}
+}
+
+@inproceedings{ho2020twowiki,
+  author    = {Xanh Ho and Anh-Khoa Duong Nguyen and Saku Sugawara and Akiko Aizawa},
+  title     = {Constructing A Multi-hop {QA} Dataset for Comprehensive Evaluation of Reasoning Steps},
+  booktitle = {Proceedings of the 28th International Conference on Computational Linguistics (COLING)},
+  pages     = {6609--6625},
+  year      = {2020}
+}
+
+@inproceedings{bai2024longbench,
+  author    = {Yushi Bai and Xin Lv and Jiajie Zhang and Hongchang Lyu and Jiankai Tang and Zhidian Huang and Zhengxiao Du and Xiao Liu and Aohan Zeng and Lei Hou and Yuxiao Dong and Jie Tang and Juanzi Li},
+  title     = {{LongBench}: A Bilingual, Multitask Benchmark for Long Context Understanding},
+  booktitle = {Proceedings of the 62nd Annual Meeting of the Association for Computational Linguistics (ACL)},
+  pages     = {3119--3137},
+  year      = {2024},
+  doi       = {10.18653/v1/2024.acl-long.172}
+}
+
 @misc{hannun2023mlx,
-  author    = {Awni Hannun and Jagrit Digani and Angelos Katharopoulos and Ronan Collobert},
-  title     = {{MLX}: Efficient and Flexible Machine Learning on {Apple} Silicon},
+  author       = {Awni Hannun and Jagrit Digani and Angelos Katharopoulos and Ronan Collobert},
+  title        = {{MLX}: Efficient and Flexible Machine Learning on {Apple} Silicon},
   howpublished = {\url{https://github.com/ml-explore/mlx}},
-  year      = {2023}
+  year         = {2023}
 }
 
-@misc{qwen35_2026,
-  author    = {{Qwen Team}},
-  title     = {{Qwen3.5}: Hybrid Linear-Attention and Sparse-Expert Language Models},
-  howpublished = {Technical Report},
-  year      = {2026}
+@article{yang2025qwen3,
+  author  = {An Yang and Anfeng Li and Baosong Yang and Beichen Zhang and Binyuan Hui and Bo Zheng and Bowen Yu and Chang Gao and Chengen Huang and Chenxu Lv and others},
+  title   = {{Qwen3} Technical Report},
+  journal = {arXiv preprint arXiv:2505.09388},
+  year    = {2025}
 }
 
-@misc{patel2026lmfclp,
-  author    = {Mahimn Patel},
-  title     = {Permission-Factored Context Ledgers: Lazy-Meet Memoization and Compositional Verification for Multi-Principal {LLM} Serving},
-  howpublished = {Working Paper, University of Toronto},
-  year      = {2026}
+@misc{qwen35team2026,
+  author       = {{Qwen Team}},
+  title        = {{Qwen3.5}: Towards Native Multimodal Agents},
+  howpublished = {\url{https://qwen.ai}},
+  year         = {2026}
+}
+
+@inproceedings{wu2025promptpeek,
+  author    = {Guanlong Wu and Zheng Zhang and Yao Zhang and Weili Wang and Jianyu Niu and Ye Wu and Yinqian Zhang},
+  title     = {I Know What You Asked: Prompt Leakage via {KV}-Cache Sharing in Multi-Tenant {LLM} Serving},
+  booktitle = {Network and Distributed System Security Symposium (NDSS)},
+  year      = {2025}
+}
+
+@article{chu2025safekv,
+  author  = {Kexin Chu and Zecheng Lin and Dawei Xiang and Zixu Shen and Jianchang Su and Cheng Chu and Yiwei Yang and Wenhui Zhang and Wenfei Wu and Wei Zhang},
+  title   = {Selective {KV}-Cache Sharing to Mitigate Timing Side-Channels in {LLM} Inference},
+  journal = {arXiv preprint arXiv:2508.08438},
+  year    = {2025}
+}
+
+@article{addagada2026kvgov,
+  author  = {Tejasvi C. Addagada},
+  title   = {Governing the {KV} Cache: Preventing Timing Side-Channel Leakage in Multi-Tenant {LLM} Inference},
+  journal = {arXiv preprint arXiv:2608.09225},
+  year    = {2026}
 }
