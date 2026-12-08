@@ -1,0 +1,67 @@
+% Clean, self-contained academic workshop style (NeurIPS/ICLR/MLSys compatible)
+\NeedsTeXFormat{LaTeX2e}
+\ProvidesPackage{workshop_2027}[2026/12/06 Academic Workshop Style]
+
+\newif\ifanonymous
+\anonymousfalse
+\DeclareOption{anonymous}{\anonymoustrue}
+\DeclareOption{preprint}{\anonymousfalse}
+\ProcessOptions\relax
+
+\RequirePackage[letterpaper,top=1.0in,bottom=1.0in,left=1.0in,right=1.0in]{geometry}
+\RequirePackage{amsmath,amssymb,amsthm}
+\RequirePackage{booktabs}
+\RequirePackage{graphicx}
+\RequirePackage{xcolor}
+\RequirePackage{enumitem}
+\RequirePackage{caption}
+\captionsetup{font=small,labelfont=bf,skip=4pt}
+\RequirePackage{microtype}
+\RequirePackage[numbers,sort&compress]{natbib}
+\PassOptionsToPackage{hyphens}{url}
+\RequirePackage[colorlinks=true,linkcolor=blue!60!black,citecolor=blue!60!black,urlcolor=blue!60!black]{hyperref}
+
+\setlength{\parindent}{1em}
+\setlength{\parskip}{0.24em}
+\linespread{1.01}
+\emergencystretch=1.6em
+
+\newtheorem{proposition}{Proposition}
+\newtheorem{definition}{Definition}
+\newtheorem{corollary}{Corollary}
+
+\newcommand{\workshoptrack}[1]{\gdef\@workshoptrack{#1}}
+\ifanonymous
+  \workshoptrack{Anonymous Workshop Submission}
+\else
+  \workshoptrack{Working Paper (December 2026)}
+\fi
+
+\renewcommand{\maketitle}{%
+  \par
+  \begingroup
+    \centering
+    \rule{\textwidth}{1.5pt}\vspace{0.6em}\\
+    {\LARGE\bfseries \@title \par}
+    \vspace{0.5em}
+    \rule{\textwidth}{0.6pt}\vspace{0.8em}\\
+    \ifanonymous
+      {\normalsize\bfseries Anonymous Author(s)}\\
+      {\small Affiliation and repository withheld for double-blind review}\\[0.4em]
+    \else
+      {\normalsize\bfseries \@author}\\[0.4em]
+    \fi
+    {\footnotesize\itshape \@workshoptrack}\\[1.0em]
+  \endgroup
+}
+
+\renewenvironment{abstract}{%
+  \begin{center}
+    \begin{minipage}{0.92\textwidth}
+      \centering{\bfseries Abstract}\par\vspace{0.35em}
+      \small\noindent\ignorespaces
+}{%
+    \end{minipage}
+  \end{center}
+  \vspace{0.6em}
+}

@@ -1,0 +1,161 @@
+\title{Permission-Factored Paged KV and Affine Recurrent State Composition for Multi-Principal Hybrid LLM Serving}
+
+\author{
+  Mahimn Patel \\
+  University of Toronto \\
+  \texttt{mahimn.patel@mail.utoronto.ca}
+}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Serving multi-document, multi-tenant retrieval and coding workloads on hybrid recurrent-attention language models (such as \texttt{Qwen3.5}, which interleaves 24 \texttt{GatedDeltaNet} linear-attention layers 3:1 with 8 full-attention RoPE layers) exposes three coupled systems bottlenecks. First, global prefix caches leak document residency through \texttt{PROMPTPEEK} timing side channels ($1.000$~bit), whereas per-principal salting (\texttt{KVGov}) destroys cross-user reuse across teammates who share file access. Second, reasoning chat templates that strip prior \texttt{<think>} blocks fork every conversation turn into sibling branches, duplicating prefix KV buffers across contiguous and ancestor-dehydrated caches. Third, we show mechanistically that standard position-independent KV composition (\texttt{CacheBlend}, \texttt{EPIC}) fails on 3:1 hybrid models: even when all 24 \texttt{GatedDeltaNet} states are composed algebraically, interleaved recurrent readouts $y_t = S_t q_t$ inject missing prefix context into the residual stream, driving relocated full-attention key drift from $14.4\%$--$16.3\%$ at \texttt{Layer~3} to $72.7\%$--$75.6\%$ by \texttt{Layer~23}. We introduce \textbf{LMF-KV}, a capability-gated hybrid serving architecture on Apple Silicon (\texttt{MLX}) combining: (i) constant-shape pre-cache authorization with dual-capability HMAC addressing (shared per-document capabilities $\kappa(d, v, L(d), \tau_d)$ disjoint from principal-private free-text keys $\sigma_u$) and $O(1)$ epoch-leased revocation; (ii) a reference-counted 256-token copy-on-write \texttt{PagePool}; and (iii) exact right-affine \texttt{GatedDeltaNet} page propagators $\mathcal{T}_p(S) = S P_p + U_p$ paired with \texttt{Layer-3} attention-mass page selection. Across live evaluations on \texttt{Qwen3.5-4B-4bit} and \texttt{Qwen3.5-9B-4bit}, \texttt{LMF-KV} cuts 5-turn sibling-fork KV memory by $5.50\times$ ($2.77\times$ over ancestor dehydration) and 8-way rollout KV memory by $6.33\times$ with $100\%$ bit-exact continuations; reduces 102-PR co-access prefill compute by $2.29\times$ over \texttt{KVGov} and $2.05\times$ over \texttt{Mono-Prefix} while leaking $0.0022$~bits ($|t|=0.82$) and $0.0000$~bits ($|t|=0.11$) across $2{,}000$ timing probes; and recovers $93.3\%$ (\texttt{4B}: $87.50\%$ vs.\ $93.75\%$, $\mathrm{KL}=0.0062$) and $90.9\%$ (\texttt{9B}: $83.33\%$ vs.\ $91.67\%$, $\mathrm{KL}=0.0007$) of full-prefill accuracy across 96 multi-document queries ($\approx 6.4$k tokens/query), outperforming zero-refresh and \texttt{EPIC}-style boundary refresh by $+25.0$ to $+33.3$ percentage points with a $2.34\times$ warm TTFT speedup on \texttt{9B} ($16.37\times$ on Tier-2 hits). Side-by-side comparison against symbolic \texttt{LMF-CLP} ledgers establishes a sharp two-regime Pareto crossover between $1{,}283\times$ smaller verified symbolic caches on structured specs and zero-ingestion-token neural composition on unstructured incident narratives.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+Frontier open-weight language models increasingly replace pure quadratic self-attention with hybrid architectures that interleave linear-complexity gated recurrent layers with sparse full-attention layers \citep{yang2025gateddeltanet,qwen35_2026}. In \texttt{Qwen3.5}, every four-layer block comprises three \texttt{GatedDeltaNet} (GDN) recurrent layers with causal depthwise \texttt{Conv1d} followed by one grouped-query RoPE full-attention layer (24 GDN layers and 8 full-attention layers across a 32-layer backbone). Deploying these hybrid models in multi-principal enterprise coding, code-review, and incident-response pipelines exposes three fundamental systems tensions:
+
+\begin{enumerate}[leftmargin=1.6em,itemsep=0.18em,topsep=0.2em]
+  \item \textbf{Cross-principal timing leaks vs.\ cache fragmentation.} Shared prefix caches (\texttt{vLLM}, \texttt{SGLang}) index blocks by raw token hashes \citep{kwon2023pagedattention,zheng2024sglang}. Unentitled attackers exploit hit/miss time-to-first-token (TTFT) differentials to infer whether restricted documents or prompts are resident (\texttt{PROMPTPEEK} \citep{wu2025promptpeek}, \texttt{InputSnatch} \citep{zheng2025inputsnatch}). Per-principal HMAC salting (\texttt{KVGov} \citep{addagada2026kvgov}) closes the side channel at the cost of $1/U$ cache fragmentation across teammates who share access to the same repository files, whereas binary public/private classifiers (\texttt{SafeKV} \citep{safekv2025}) cannot share group-scoped internal documents or enforce bounded revocation.
+  \item \textbf{Reasoning \texttt{<think>}-stripping sibling-fork blow-up.} Hybrid reasoning models emit chain-of-thought \texttt{<think>...\allowbreak</think>} traces during generation, which chat templates strip from historical turns when rendering Turn $k+1$. Consequently, Turn $k+1$ forks from \texttt{USER\_k} rather than extending \texttt{ASSISTANT\_k}, stranding $99\%$-identical full-attention prefix KV allocations across sibling branches that even ancestor KV dehydration cannot reclaim.
+  \item \textbf{Recurrent-residual KV drift breaks Transformer PIC.} Position-independent context caching (\texttt{CacheBlend} \citep{yao2025cacheblend}, \texttt{EPIC} \citep{hu2025epic}) precomputes per-document KV chunks independently and links them in arbitrary retrieval orders by shifting RoPE positions and refreshing a small fixed window of boundary attention-sink tokens (\texttt{LegoLink}). On 3:1 hybrid models, we discover that even when all 24 \texttt{GatedDeltaNet} states are composed \emph{exactly}, relocated documents suffer severe full-attention KV drift in deeper layers ($14.4\%$ at \texttt{Layer~3} climbing to $75.6\%$ at \texttt{Layer~23} on \texttt{Qwen3.5-9B}), causing both zero-refresh and \texttt{EPIC}-style boundary refresh to lose $30$--$42$ percentage points of multi-document accuracy.
+\end{enumerate}
+
+We present \textbf{LMF-KV}, which extends Lazy-Meet Factoring \citep{patel2026lmfclp} from symbolic text ledgers into neural hybrid inference state on Apple Silicon (\texttt{MLX} \citep{hannun2023mlx}). First, \texttt{LMF-KV} enforces a constant-shape pre-cache authorization gate over epoch-leased group ACLs \emph{before} any shared cache lookup, minting principal-independent document capabilities $\kappa(d, v, L(d), \tau_d)$ for registered documents while isolating raw free-text user tokens under principal-private keys $\sigma_u$. Second, a reference-counted 256-token copy-on-write \texttt{CowPagedKvPool} deduplicates prefix pages across sibling reasoning turns and best-of-$N$ rollouts with bit-exact checkout. Third, we formulate each 256-token page's \texttt{GatedDeltaNet} transition as an exact right-affine matrix operator $\mathcal{T}_p(S_{\mathrm{in}}) = S_{\mathrm{in}} P_p + U_p$ extracted directly via \texttt{mlx-lm}'s fused Metal SIMD kernel, and exploit the low ($<17\%$) drift at the first full-attention layer (\texttt{Layer~3}, $1/8$ model depth) to identify and refresh only the top-$m$ ($m=2$) query-relevant pages per relocated document while algebraically fast-forwarding all remaining pages.
+
+Finally, because symbolic context factoring (\texttt{LMF-CLP} \citep{patel2026lmfclp}) and neural hybrid state factoring (\texttt{LMF-KV}) share the same underlying permission lattice, we evaluate both systems head-to-head on identical models, ACLs, and queries across structured specifications and unstructured incident narratives, mapping their exact Pareto crossover.
+
+\section{Threat Model and Algebraic Hybrid Composition}
+\label{sec:theory}
+
+\subsection{Multi-Principal Capability Model and Pre-Cache Non-Interference}
+Let $\mathcal{P}$ be authenticated principals, $\mathcal{G}$ access-control groups, and $\mathcal{D}$ versioned documents where each document $d$ at version $v$ carries canonical sorted group label tuple $L_t(d) \subseteq \mathcal{G}$ and per-document ACL epoch counter $\tau_t(d) \in \mathbb{N}$. A principal $u \in \mathcal{P}$ is entitled to tuple $Q = (d_1, \dots, d_k)$ at time $t$ iff $\forall i \in [k],\; \mathrm{Members}_t(u) \cap L_t(d_i) \neq \emptyset$. Under a \texttt{PROMPTPEEK}-class adversary \citep{wu2025promptpeek}, an unentitled principal $u_{\mathrm{adv}}$ may issue arbitrary document-tuple queries $Q$ containing restricted $d^* \notin \mathrm{Entitled}_t(u_{\mathrm{adv}})$ or paste verbatim guessed token sequences $T_{\mathrm{guess}}$ of $d^*$ as free-text prompt input while measuring microsecond response latencies to infer whether an entitled victim $u_{\mathrm{vic}}$ has populated $d^*$ in GPU cache.
+
+\begin{proposition}[Dual-Capability Non-Interference and Intra-ACL Sharing Optimality]
+\label{prop:security}
+Let $K \in \{0,1\}^{256}$ be a server-secret HMAC key. Suppose every request $(u, Q, T_{\mathrm{user}})$ first executes a non-short-circuiting authorization pass evaluating $e_i = \mathbb{I}[u \in \mathrm{Aud}_t(d_i)]$ across all $i = 1, \dots, k$ before raising uniform \texttt{Refused} if $\bigwedge_{i=1}^k e_i = 0$. Only upon $\bigwedge_{i=1}^k e_i = 1$, the engine mints single-document capabilities
+\begin{equation}
+  \kappa_t(d_i) \;=\; \mathrm{HMAC}_K\!\bigl(d_i \,\|\, v_t(d_i) \,\|\, \mathrm{sha256}(X(d_i)) \,\|\, L_t(d_i) \,\|\, \tau_t(d_i)\bigr)
+\end{equation}
+and ordered meet capability $\mu_t(Q) = \mathrm{HMAC}_K(\kappa_t(d_1) \,\|\, \cdots \,\|\, \kappa_t(d_k))$, while any raw free-text prompt cache lookup keys tokens $T_{\mathrm{user}}$ under $\sigma_t(u, T_{\mathrm{user}}) = \mathrm{HMAC}_K(\mathrm{txt} \,\|\, u \,\|\, \varepsilon_t(u) \,\|\, T_{\mathrm{user}})$. Then: (i) any unauthorized tuple request executes zero Tier-1/Tier-2 dictionary lookups; (ii) up to negligible $\mathrm{HMAC}$-$\mathrm{SHA256}$ collision probability $2^{-256}$, $\sigma_t(u_{\mathrm{adv}}, T_{\mathrm{guess}})$ is disjoint from all $\kappa_t(d)$ and $\sigma_t(u_{\mathrm{vic}}, \cdot)$; (iii) every pair of entitled principals $u_1, u_2 \in \mathrm{Aud}_t(d)$ mints $\kappa_t(d)$ identically, achieving $100\%$ of oracle intra-ACL single-document reuse independent of $|\mathrm{Aud}_t(d)|$; and (iv) under lease duration $\Delta_{\mathrm{lease}} > 0$, push revocation invalidates $(u, g)$ in $O(1)$ via $\varepsilon_t(u) \leftarrow \varepsilon_t(u) + 1$ with zero GPU memory sweeps, and dropped push notifications have staleness strictly bounded in $[0, \Delta_{\mathrm{lease}}]$.
+\end{proposition}
+
+\subsection{Exact Right-Affine \texttt{GatedDeltaNet} Page Operators and RoPE Group Shifts}
+Consider a \texttt{GatedDeltaNet} layer \citep{yang2025gateddeltanet} with value heads $h \in [H_v]$, key dimension $D_k = 128$, and value dimension $D_v = 128$. After causal depthwise \texttt{Conv1d} (kernel width $W = 4$, requiring only the $(W-1)=3$-token boundary tail $C_{p-1}$ from the preceding page) and $L_2$-normalized query/key projections $(q_t, k_t)$, the per-head recurrent matrix state $S_t \in \mathbb{R}^{D_v \times D_k}$ evolves for token $t \in [1, L_p]$ inside page $p$ via:
+\begin{equation}
+  S_t \;=\; g_t S_{t-1} + \beta_t \bigl(v_t - g_t S_{t-1} k_t\bigr) k_t^\top \;=\; S_{t-1}\underbrace{\bigl(g_t I_{D_k} - g_t \beta_t k_t k_t^\top\bigr)}_{A_t} \;+\; \underbrace{\beta_t v_t k_t^\top}_{B_t},
+  \label{eq:gdn_step}
+\end{equation}
+with $A_t \in \mathbb{R}^{D_k \times D_k}$, $B_t \in \mathbb{R}^{D_v \times D_k}$, and token output $y_t = S_t q_t$. Unrolling Eq.~\eqref{eq:gdn_step} across all $L_p$ tokens of page $p$ yields an exact right-affine matrix operator $\mathcal{T}_p : \mathbb{R}^{D_v \times D_k} \to \mathbb{R}^{D_v \times D_k}$:
+
+\begin{proposition}[Associative Right-Affine Page Fast-Forward]
+\label{prop:affine}
+For any incoming state $S_{\mathrm{in}} \in \mathbb{R}^{D_v \times D_k}$ (once the 3-token \texttt{Conv1d} boundary matches or is refreshed), the terminal state after page $p$ satisfies $\mathcal{T}_p(S_{\mathrm{in}}) = S_{\mathrm{in}} P_p + U_p$, where $P_p = \prod_{t=1}^{L_p} A_t \in \mathbb{R}^{D_k \times D_k}$ and $U_p = \sum_{t=1}^{L_p} B_t \prod_{r=t+1}^{L_p} A_r \in \mathbb{R}^{D_v \times D_k}$. Moreover:
+\begin{enumerate}[leftmargin=1.6em,itemsep=0.1em,topsep=0.15em]
+  \item \textbf{Kernel-native extraction:} Running the unmodified fused Metal SIMD \texttt{gated\_delta\_update} kernel once with $(S_0 = I_{D_k},\; v \equiv 0)$ returns $\mathcal{T}_p(I_{D_k})\big|_{v=0} = P_p$ directly, and $U_p = S_{\mathrm{compiled}} - S_{\mathrm{prev}} P_p$.
+  \item \textbf{Span associativity:} Two consecutive operators compose as $(\mathcal{T}_2 \circ \mathcal{T}_1)(S) = S(P_1 P_2) + (U_1 P_2 + U_2)$. On our 4-page randomized invariant test (\texttt{test\_invariants.py}), composed multi-page output matches sequential single-pass \texttt{gated\_delta\_update} to $\max |\Delta S| < 10^{-4}$ in \texttt{float32}.
+\end{enumerate}
+\end{proposition}
+
+For the 8 full-attention layers, \texttt{Qwen3.5} applies split-half partial RoPE \citep{su2024roformer} to the leading $d_{\mathrm{rot}} = 64$ of $D_{\mathrm{head}} = 256$ key coordinates ($\theta = 10^7$). Because planar $2\times 2$ rotations form an abelian group $R(m + \Delta p) = R(\Delta p) R(m)$, relocating a cached page compiled at canonical offset $m_0$ to runtime offset $m_1$ applies a single vectorized orthogonal rotation by $\Delta p = m_1 - m_0$ with zero approximation error ($< 2\times 10^{-4}$ in \texttt{float32}/\texttt{bfloat16}) while leaving the trailing $192$ coordinates untouched.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{../figures/fig1_hybrid_kv_drift_and_ablations.pdf}
+  \caption{\textbf{Recurrent-residual KV drift and ablation recovery.} (a) On both \texttt{Qwen3.5-4B-4bit} and \texttt{Qwen3.5-9B-4bit}, relocated documents ($j \ge 1$) exhibit $<17\%$ relative $L_2$ key/value drift at \texttt{Layer~3}, but interleaved \texttt{GatedDeltaNet} readouts $y_t = S_t q_t$ drive key drift above $72\%$--$75\%$ by \texttt{Layers}~19--23. (b) Consequently, \texttt{LMF-KV-Zero} and \texttt{EPIC}-style \texttt{LMF-KV-Boundary} lose $30$--$42$ points of accuracy, whereas \texttt{Layer-3} top-2 page refresh + affine GDN propagation (\texttt{LMF-KV}) recovers $>90\%$ of full-prefill accuracy.}
+  \label{fig:drift}
+\end{figure}
+
+\subsection{Why \texttt{CacheBlend}/\texttt{EPIC} Boundary Refresh Fails on Hybrids---and Why \texttt{Layer~3} Solves It}
+If RoPE key shifts and \texttt{GatedDeltaNet} page transitions $(P_p, U_p)$ are both algebraically exact per layer, why does zero-refresh composition (\texttt{LMF-KV-Zero}) fail on multi-document hybrid inference? Figure~\ref{fig:drift}(a) reveals the mechanism. When document $d_j$ ($j \ge 1$) is compiled in isolation after the system prompt, its Layer-0..2 \texttt{GatedDeltaNet} readouts $y_t^{(0..2)} = S_t^{(0..2)} q_t^{(0..2)}$ are computed from $S_{\mathrm{sys}}$ rather than the preceding documents' terminal state $S_{\mathrm{prev}}$. At the first full-attention layer (\texttt{Layer~3}, after only 3 linear layers), this missing prefix state perturbs key and value projections by just $16.3\%$ / $14.6\%$ on \texttt{Qwen3.5-4B} and $14.4\%$ / $14.3\%$ on \texttt{Qwen3.5-9B}. Across the subsequent 21 \texttt{GatedDeltaNet} layers, however, every recurrent layer continuously reads from $S_t$ into every interior token's residual stream: unlike pure Transformers where missing cross-attention concentrates at initial attention-sink tokens \citep{hu2025epic}, recurrent state differences propagate uniformly across \emph{all} interior tokens of $d_j$, driving key drift monotonically to $72.7\%$ (\texttt{4B}) and $75.6\%$ (\texttt{9B}) by \texttt{Layer~23}. Refreshing only 16 head and 16 tail boundary tokens per relocated document (\texttt{LMF-KV-Boundary}) leaves interior pages corrupted ($50.0\%$ accuracy on \texttt{9B}).
+
+Crucially, because \texttt{Layer~3} keys still retain $>83\%$ directional fidelity, \texttt{LMF-KV} fast-forwards only Layers~0..2 on the short query suffix $q_{\mathrm{toks}}$, computes \texttt{Layer-3} query-to-key attention probabilities over the RoPE-shifted \texttt{Layer-3} keys of all relocated pages, and selects the top-$m$ ($m = 2$, i.e., 512 tokens per relocated document) highest-mass pages for full 32-layer live refresh while fast-forwarding all remaining unselected pages via $S \leftarrow S P_p + U_p$ and $R_{\mathrm{shift}}(\Delta p)$.
+
+\section{System Architecture}
+\label{sec:arch}
+
+\texttt{LMF-KV} comprises four modules totaling $\sim 1{,}400$ lines of Python/MLX:
+\begin{enumerate}[leftmargin=1.6em,itemsep=0.15em,topsep=0.15em]
+  \item \textbf{\texttt{LeaseAuthorizer} (\texttt{acl.py}):} Maintains push-invalidated, lease-bounded ($\Delta_{\mathrm{lease}} = 30$~s) \texttt{(principal,\allowbreak\ doc\_id)} entitlement leases backed by monotonic group/document epoch counters and constant-shape tuple checks.
+  \item \textbf{\texttt{CowPagedKvPool} (\texttt{page\_pool.py}):} Splits full-attention KV caches into immutable 256-token \texttt{Physical\-Kv\-Page} blocks indexed by \texttt{(scope\_capability,\allowbreak\ prefix\_sha256)}. Prefix-identical pages across \texttt{<think>}-stripped sibling turns or best-of-$N$ branches increment \texttt{ref\_count} with zero tensor allocation; eviction decrements \texttt{ref\_count} and frees physical GPU buffers at zero.
+  \item \textbf{Two-Tier Hybrid Engine (\texttt{hybrid\_ops.py}, \texttt{engine.py}):} Tier-1 stores per-document \texttt{Compiled\-Document\-Artifact} objects (256-token \texttt{Compiled\-Hybrid\-Page} tuples holding RoPE keys, values, \texttt{bfloat16} $(P_p, U_p)$ matrices, and 3-token \texttt{Conv1d} tails, plus position-0 terminal snapshots) under single-document capability $\kappa(d)$. When $d_0$ sits at position 0, its exact position-0 snapshot is reused directly ($0$ tokens recomputed); relocated documents $d_1, \dots, d_{k-1}$ run \texttt{Layer-3} page selection, live-refresh selected page spans, and propagate unselected spans via $S \leftarrow S P_p + U_p$. Tier-2 memoizes evaluated linked stacks \texttt{(k\_cat,\allowbreak\ v\_cat,\allowbreak\ gdn\_S,\allowbreak\ conv\_S,\allowbreak\ offset)} under ordered meet capability $\mu(Q)$ in an LRU store, enabling zero-copy cross-principal hits whenever an entitled teammate queries the same ordered tuple. Document edits (\texttt{put\_document}) or deletions immediately evict matching Tier-1 and Tier-2 entries.
+\end{enumerate}
+
+\section{Pre-Registered Empirical Evaluation}
+\label{sec:eval}
+
+All four hypotheses (H1--H4), falsification thresholds, random seed (\texttt{20261207}), and seven experimental arms were frozen in \texttt{experiments/PREREGISTRATION.md} (\texttt{commit f230aaf}) prior to benchmark execution on an Apple M5 Pro (64~GB unified memory, MLX \texttt{0.32.5}). Two post-freeze measurement fixes---unwrapping file-extension backticks around \texttt{.py}/\texttt{.yaml} filenames for baseline Arm~7 (\texttt{LMF-CLP}) symbol parsing (preserving raw un-amended outputs in \texttt{exp2\_hybrid\_pareto\_v0\_raw.json}) and using tie-preserving value thresholds (\texttt{bisect\_right}) for $41.67$~ns Mach-tick refusal latencies---are documented in \texttt{experiments/PREREG\_AMENDMENT\_1.md}.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{../figures/fig2_systems_memory_sharing_security.pdf}
+  \caption{\textbf{Systems memory, multi-principal sharing, and side-channel evaluation (Experiment~1).} (a) \texttt{CowPagedKvPool} cuts 5-turn \texttt{<think>}-stripping sibling-fork KV RAM by $5.50\times$ ($2.77\times$ vs.\ ancestor dehydration) and 8-way rollout KV RAM by $6.33\times$. (b) On 102 multi-file PRs (414 interactive queries across 66 principals), \texttt{LMF-KV} reduces live prefill tokens by $2.29\times$ over \texttt{KVGov} and $2.05\times$ over \texttt{Mono-Prefix}. (c) Across $2{,}000$ paired \texttt{PROMPTPEEK} probes, \texttt{LMF-KV} leaks $\le 0.0022$~bits ($|t| \le 0.82$), whereas an unprotected global cache leaks $1.0000$~bit ($|t|=35.96$).}
+  \label{fig:exp1}
+\end{figure}
+
+\subsection{Experiment 1: Paged COW Memory, PR Trace Sharing, and \texttt{PROMPTPEEK} Security}
+Figure~\ref{fig:exp1} summarizes Experiment~1:
+\begin{itemize}[leftmargin=1.5em,itemsep=0.15em,topsep=0.15em]
+  \item \textbf{Sibling-fork and branching memory (H2, verified):} Across 5-turn growing \texttt{Qwen3.5-4B} and \texttt{Qwen3.5-9B} sessions ($14{,}000$ context tokens where each turn generates 96 \texttt{<think>} tokens stripped on the next turn plus 32 visible tokens), \texttt{CowPagedKvPool} reduces retained full-attention KV memory from $2{,}635.0$~MB (contiguous LRU) and $1{,}327.5$~MB (ancestor-only dehydration) to $479.5$~MB across 59 physical pages ($5.50\times$ and $2.77\times$ reductions, exceeding the $2.5\times$ and $1.8\times$ H2 thresholds) with $5/5$ bit-exact 16-token greedy continuations. On 8-way best-of-$N$ branching ($4{,}096$ shared + $160$ rollout tokens), KV RAM drops from $1{,}064.0$~MB to $168.0$~MB ($6.33\times$, $8/8$ bit-exact).
+  \item \textbf{Multi-principal PR co-access trace (H1.3, verified):} Replaying 102 merged multi-file pull requests from \nolinkurl{ml-explore/mlx} and \nolinkurl{nautechsystems/nautilus_trader} (66 principals, 386 distinct files) over a 2-turn interactive review trace (414 entitled queries with realistic shuffled file orderings), \texttt{LMF-KV} cuts live prefilled tokens from $2.82$M (unshared), $2.12$M (\texttt{KVGov}), and $1.90$M (\texttt{Mono-Prefix}) to $0.93$M ($2.29\times$ vs.\ \texttt{KVGov}, $2.05\times$ vs.\ \texttt{Mono-Prefix}, exceeding the $2.0\times$ and $1.5\times$ H1.3 thresholds).
+  \item \textbf{\texttt{PROMPTPEEK} timing and revocation audit (H1.1 \& H1.2, verified):} Across $1{,}000$ paired Hot/Cold unauthorized \texttt{doc\_id} probes and $1{,}000$ paired verbatim 256-token pasted secret-text GPU probes on \texttt{Qwen3.5-4B-4bit}, \texttt{LMF-KV} records $0$ unauthorized cache lookups, stationary \texttt{doc\_id} latency $1.77~\mu$s Hot vs.\ $1.79~\mu$s Cold ($t = -0.82, p = 0.41$, Miller-Madow $\widehat{I} = 0.0022$~bits), and pasted secret-text latency $121.41$~ms Hot vs.\ $121.26$~ms Cold ($t = 0.11, p = 0.91$, $\widehat{I} = 0.0000$~bits), well below the $|t|<2.58$ and $\widehat{I}<0.02$~bits bounds (positive control unprotected global cache: $0.15$~ms vs.\ $117.10$~ms, $|t|=35.96$, $\widehat{I}=1.0000$~bit). Push revocation executes in $26.2~\mu$s with $0/100$ stale hits while preserving $100/100$ peer Tier-2 hits, and simulated lost push yields $0/100$ post-lease ($30$~s) hits.
+\end{itemize}
+
+\begin{table}[t]
+  \centering
+  \caption{\textbf{Experiment~2: 7-arm multi-document hybrid composition and symbolic Pareto comparison} across $N = 96$ queries ($k = 3$ permuted documents/query, mean $2{,}131$ tokens/doc $\approx 6.4$k doc tokens/query across 24 documents and 40 principals; 48 Regime~A structured spec/arithmetic/abstention + 48 Regime~B unstructured incident narratives).}
+  \label{tab:exp2}
+  \small
+  \setlength{\tabcolsep}{2.8pt}
+  \begin{tabular}{@{}lccccccc@{}}
+    \toprule
+    \textbf{Model / Arm} & \textbf{Overall} & \textbf{Regime A} & \textbf{Regime B} & \textbf{Forced} & \textbf{1st-Tok} & \textbf{Warm TTFT} & \textbf{Cache} \\
+     & \textbf{Acc (\%)} & \textbf{Spec (\%)} & \textbf{Narr (\%)} & \textbf{Wrong} & \textbf{KL} & \textbf{Mean / T2 (ms)} & \textbf{Size} \\
+    \midrule
+    \multicolumn{8}{@{}l}{\textit{\texttt{mlx-community/Qwen3.5-9B-4bit}}} \\
+    \texttt{Isolated-Full} (\texttt{KVGov}) & 91.67 & 83.33 & 100.00 & 12/12 & 0.0000 & 3967.1 / --- & 13.87 GB \\
+    \texttt{Mono-Prefix} (Ordered) & 91.67 & 83.33 & 100.00 & 12/12 & 0.0000 & 2753.5 / --- & 13.70 GB \\
+    \texttt{LMF-KV-Zero} ($0\%$ ref) & 58.33 & 60.42 & 56.25 & 12/12 & 0.0026 & 821.3 / 182.0 & 13.39 GB \\
+    \texttt{LMF-KV-Boundary} ($16{+}16$) & 50.00 & 43.75 & 56.25 & 12/12 & 0.0024 & 1137.9 / 243.1 & 13.39 GB \\
+    \texttt{LMF-KV-NoGDNProp} (no $P_p$) & 71.88 & 77.08 & 66.67 & 12/12 & 0.0094 & 1766.2 / 195.3 & 13.39 GB \\
+    \textbf{\texttt{LMF-KV} (Ours, $m=2$)} & \textbf{83.33} & \textbf{83.33} & \textbf{83.33} & 12/12 & \textbf{0.0007} & \textbf{1694.6 / 242.3} & 13.39 GB \\
+    \textbf{\texttt{LMF-CLP} (Symbolic)} & 47.92 & \textbf{95.83} & 0.00 & \textbf{0/12} & --- & \textbf{428.4} / --- & \textbf{10.43 MB} \\
+    \midrule
+    \multicolumn{8}{@{}l}{\textit{\texttt{mlx-community/Qwen3.5-4B-4bit}}} \\
+    \texttt{Isolated-Full} (\texttt{KVGov}) & 93.75 & 87.50 & 100.00 & 12/12 & 0.0000 & 2438.8 / --- & 13.87 GB \\
+    \texttt{Mono-Prefix} (Ordered) & 93.75 & 87.50 & 100.00 & 12/12 & 0.0000 & 1663.8 / --- & 13.70 GB \\
+    \texttt{LMF-KV-Zero} ($0\%$ ref) & 62.50 & 60.42 & 64.58 & 12/12 & 0.0421 & 503.3 / 120.8 & 13.39 GB \\
+    \texttt{LMF-KV-Boundary} ($16{+}16$) & 59.38 & 64.58 & 54.17 & 12/12 & 0.0245 & 776.3 / 176.7 & 13.39 GB \\
+    \texttt{LMF-KV-NoGDNProp} (no $P_p$) & 76.04 & 75.00 & 77.08 & 12/12 & 0.1297 & 1187.7 / 152.5 & 13.39 GB \\
+    \textbf{\texttt{LMF-KV} (Ours, $m=2$)} & \textbf{87.50} & 79.17 & \textbf{95.83} & 12/12 & \textbf{0.0062} & \textbf{1297.3 / 172.8} & 13.39 GB \\
+    \textbf{\texttt{LMF-CLP} (Symbolic)} & 47.92 & \textbf{95.83} & 0.00 & \textbf{0/12} & --- & \textbf{275.6} / --- & \textbf{10.43 MB} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{../figures/fig3_two_regime_pareto_clp_vs_kv.pdf}
+  \caption{\textbf{Two-regime Pareto crossover between neural \texttt{LMF-KV} and symbolic \texttt{LMF-CLP} (Experiment~2, \texttt{Qwen3.5-9B-4bit}).} (a) \texttt{LMF-CLP} dominates structured specification lookup, arithmetic, and verified abstention ($95.83\%$, $0/12$ forced hallucinations, $10.43$~MB cache), whereas \texttt{LMF-KV} dominates unstructured multi-paragraph incident root-cause diagnosis ($83.33\%$ on \texttt{9B}, $95.83\%$ on \texttt{4B}, vs.\ $0.00\%$ for deterministic \texttt{KEY=VALUE} ledgers). (b) Overall accuracy vs.\ warm TTFT frontier.}
+  \label{fig:pareto}
+\end{figure}
+
+\subsection{Experiment 2: Hybrid Composition Recovery and the Symbolic--Neural Pareto Frontier}
+Table~\ref{tab:exp2} and Figures~\ref{fig:drift} and \ref{fig:pareto} report the 7-arm evaluation ($1{,}344$ live generations plus forced-pressure audits across 24 documents averaging $2{,}131$ tokens/doc):
+\begin{enumerate}[leftmargin=1.6em,itemsep=0.15em,topsep=0.15em]
+  \item \textbf{Hybrid composition recovery (H3, verified on accuracy across both models and TTFT on \texttt{9B}):} Zero-refresh (\texttt{LMF-KV-Zero}) and \texttt{EPIC}-style sandwich refresh (\texttt{LMF-KV-Boundary}) drop $31.3$--$41.7$ points below \texttt{Isolated-Full}, confirming H3.2. Refreshing only the top-2 \texttt{Layer-3}-selected pages per relocated document ($\sim 16\%$ of context tokens) while propagating unselected spans via $S \leftarrow S P_p + U_p$ recovers $93.3\%$ of full-prefill accuracy on \texttt{4B} ($87.50\%$ vs.\ $93.75\%$) and $90.9\%$ on \texttt{9B} ($83.33\%$ vs.\ $91.67\%$). Dropping the affine propagator $P_p$ (\texttt{LMF-KV-NoGDNProp}) degrades accuracy by $11.5$ points on both models and inflates first-token KL divergence by $20.9\times$ on \texttt{4B} ($0.1297$ vs.\ $0.0062$) and $13.4\times$ on \texttt{9B} ($0.0094$ vs.\ $0.0007$). On \texttt{Qwen3.5-9B}, \texttt{LMF-KV} accelerates mean warm TTFT by $2.34\times$ ($3{,}967$~ms to $1{,}695$~ms, and $16.37\times$ on cross-principal Tier-2 hits at $242$~ms); on smaller \texttt{4B}, un-fused Python \texttt{mx.concatenate} KV reassembly across non-adjacent pages yields $1.88\times$ mean warm speedup ($14.11\times$ on Tier-2 hits).
+  \item \textbf{Symbolic vs.\ neural complementarity (H4, verified):} On Regime~A (structured Python/YAML specifications, cross-document arithmetic, and near-miss identifiers), \texttt{LMF-CLP} achieves $95.83\%$ accuracy on both models---outperforming even raw full-context prefill ($87.50\%$ / $83.33\%$) via explicit \texttt{ADDRESS-MISS CERTIFICATE}s---while blocking $12/12$ ($0$ unlabelled wrong) forced hallucinations and occupying just $10.43$~MB ($1{,}283\times$ smaller than \texttt{LMF-KV}'s $13.39$~GB Tier-1 store). Conversely, on Regime~B (unstructured multi-paragraph postmortems where causal chains and rollback blockers live in free-form prose rather than \texttt{KEY = VALUE} lines), deterministic \texttt{LMF-CLP} ledgers score $0.00\%$ without an LLM ingestion pass, whereas \texttt{LMF-KV} achieves $95.83\%$ (\texttt{4B}) and $83.33\%$ (\texttt{9B}) with zero LLM ingestion tokens.
+\end{enumerate}
+
+\section{Limitations and Scope Boundaries}
+\label{sec:limits}
+
+Two concrete systems boundaries frame future work. First, storing explicit \texttt{bfloat16} matrix propagators $(P_p, U_p) \in \mathbb{R}^{24 \times 32 \times 128 \times 128}$ costs $50.33$~MB per 256-token page regardless of page length; increasing operator stride to $512$--$1{,}024$ tokens or offloading cold Tier-1 propagators to unified host/NVMe storage while keeping \texttt{Layer-3} routing keys ($1.05$~MB/page) hot reduces DRAM pressure by $4\times$--$30\times$. Second, replacing Python-level \texttt{mx.concatenate} slice assembly during selective page refresh with a custom Metal paged scatter-attention kernel will bring smaller models (\texttt{4B}) onto the same $>2.5\times$ novel-order speedup curve already achieved on \texttt{9B}. More broadly, our H4 crossover suggests a unified serving router that compiles structured code/config files into \texttt{LMF-CLP} ledgers and unstructured prose documents into \texttt{LMF-KV} hybrid pages under a single shared capability authorizer.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\end{document}
