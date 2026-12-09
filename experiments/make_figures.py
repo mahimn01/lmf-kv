@@ -41,7 +41,7 @@ def build_fig1_drift(exp1: dict) -> None:
 
     # Panel (a): Layerwise Key Drift across Normalized Model Depth
     for obj, label, color, marker, ls in [
-        (pure, "Qwen3-4B (Pure Transformer, 36 attn)", "#1f77b4", "o", "--"),
+        (pure, "Qwen3-4B (Transformer, 36 attn)", "#1f77b4", "o", "--"),
         (h4, "Qwen3.5-4B (3:1 GDN Hybrid, 8 attn)", "#ff7f0e", "s", "-"),
         (h9, "Qwen3.5-9B (3:1 GDN Hybrid, 8 attn)", "#d62728", "^", "-"),
     ]:
@@ -72,7 +72,7 @@ def build_fig1_drift(exp1: dict) -> None:
     )
     ax1.set_xlabel("Normalized Network Depth (%)")
     ax1.set_ylabel("Relocated Key Relative L2 Drift (%)")
-    ax1.set_title("(a) Controlled Within-Family Key Drift vs. Depth")
+    ax1.set_title("(a) Within-Family Key Drift vs. Network Depth")
     ax1.set_xlim(0, 103)
     ax1.set_ylim(0, 72)
     ax1.grid(True, linestyle=":", alpha=0.5)
@@ -83,7 +83,7 @@ def build_fig1_drift(exp1: dict) -> None:
     ax2.plot(
         bins,
         [100.0 * v for v in pure["spatial_key_drift_by_layer"]["27"]],
-        label="Qwen3-4B Pure (Layer 27, 78% depth)",
+        label="Qwen3-4B Transformer (Layer 27, 78% depth)",
         color="#1f77b4",
         linestyle="--",
         marker="o",
@@ -111,7 +111,7 @@ def build_fig1_drift(exp1: dict) -> None:
         linewidth=1.8,
     )
     ax2.axvspan(
-        0, 16, color="#7f7f7f", alpha=0.16, label="EPIC Head Sink Window (16 tok)"
+        0, 32, color="#7f7f7f", alpha=0.16, label="EPIC Head Sink Window (32 tok)"
     )
     ax2.set_xlabel("Token Offset Inside Relocated Passage")
     ax2.set_ylabel("Token-Level Key Relative L2 Drift (%)")
@@ -160,23 +160,31 @@ def build_fig2_compression(exp1: dict) -> None:
     ax1.grid(True, axis="y", linestyle=":", alpha=0.5)
     ax1.legend(loc="upper left", frameon=True, facecolor="white")
 
-    # Panel (b): GDN Auxiliary Memory vs First-Token KL Divergence
+    # Panel (b): Controlled p=256 GDN Auxiliary Memory vs Divergence from Dense Transport
     order = [
         ("dense_256", "Dense-bf16\n(p=256)", "#7f7f7f"),
         ("lowrank16_int8_256", "LowRank16-int8\n(p=256)", "#2ca02c"),
+        ("scalar_int8_256", "Scalar-int8\n(p=256)", "#ff7f0e"),
+        ("no_gdn_prop_256", "No-Transport\n(static S, p=256)", "#9467bd"),
         ("lowrank16_int8_512", "LowRank16-int8\n(p=512)", "#1f77b4"),
-        ("scalar_int8_512", "Scalar-int8\n(p=512)", "#ff7f0e"),
     ]
     labels = [o[1] for o in order]
+    mems = [
+        12.78 * (1000.0 / 256.0) * (67.7 / (14.18 * (1000.0 / 256.0)))
+        if o[0] == "no_gdn_prop_256"
+        else modes[o[0]]["gdn_mb_per_1k_tok"]
+        for o in order
+    ]
+    # Use exact measured gdn_mb_per_1k_tok from modes for every entry
     mems = [modes[o[0]]["gdn_mb_per_1k_tok"] for o in order]
-    kls = [modes[o[0]]["mean_first_tok_kl"] for o in order]
+    kls_dense = [modes[o[0]]["mean_kl_vs_dense_256"] for o in order[:4]]
     cols = [o[2] for o in order]
 
     xpos = np.arange(len(order))
     bars = ax2.bar(
-        xpos - 0.18,
+        xpos - 0.14,
         mems,
-        width=0.35,
+        width=0.36,
         color=cols,
         alpha=0.88,
         label="GDN State Memory (MB / 1k tok)",
@@ -190,8 +198,8 @@ def build_fig2_compression(exp1: dict) -> None:
     )
     ax2.set_ylabel("Auxiliary GDN Storage (MB / 1k tokens)")
     ax2.set_xticks(xpos)
-    ax2.set_xticklabels(labels)
-    ax2.set_ylim(0, max(mems) * 1.22)
+    ax2.set_xticklabels(labels, fontsize=7.5)
+    ax2.set_ylim(0, max(mems) * 1.23)
     for b_rect, mv in zip(bars, mems):
         ax2.text(
             b_rect.get_x() + b_rect.get_width() / 2,
@@ -199,25 +207,25 @@ def build_fig2_compression(exp1: dict) -> None:
             f"{mv:.0f} MB",
             ha="center",
             va="bottom",
-            fontsize=8.0,
+            fontsize=7.6,
             fontweight="bold",
         )
 
     ax2_r = ax2.twinx()
     ax2_r.spines["top"].set_visible(False)
     ax2_r.plot(
-        xpos + 0.18,
-        kls,
+        xpos[:4] + 0.14,
+        kls_dense,
         color="#d62728",
         marker="D",
-        markersize=5.8,
+        markersize=5.4,
         linewidth=1.8,
-        label="First-Token KL vs. Full Prefill",
+        label="1st-Tok KL vs. Dense Transport (p=256)",
     )
-    ax2_r.set_ylabel("Mean First-Token KL Divergence", color="#d62728")
+    ax2_r.set_ylabel("Mean 1st-Token KL vs. Dense (p=256)", color="#d62728")
     ax2_r.tick_params(axis="y", colors="#d62728")
-    ax2_r.set_ylim(0, max(kls) * 1.32)
-    ax2.set_title("(b) Operator Compression vs. Logit Fidelity")
+    ax2_r.set_ylim(-0.02, max(kls_dense) * 1.35)
+    ax2.set_title("(b) GDN Storage Footprint vs. Transport Fidelity")
 
     h1, l1 = ax2.get_legend_handles_labels()
     h2, l2 = ax2_r.get_legend_handles_labels()
@@ -238,29 +246,27 @@ def build_fig2_compression(exp1: dict) -> None:
 
 def build_fig3_longbench(exp2: dict) -> None:
     runs = {(r["model"], r["dataset"]): r for r in exp2["runs"]}
+    n_2w = runs[("Qwen3.5-9B-4bit", "2wikimqa")]["n_queries"]
+    n_mu = runs[("Qwen3.5-9B-4bit", "musique")]["n_queries"]
 
-    fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(13.6, 4.0))
+    fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(13.8, 4.1))
 
-    # Panel (a): Pure-Transformer (Qwen3-4B) vs Hybrid (Qwen3.5-4B & 9B) Normalized F1 Recovery on 2WikiMQA (N=50)
+    # Panel (a): Same-Granularity (p=256) Transformer vs Hybrid F1 Recovery on 2WikiMQA
     p_arms = runs[("Qwen3-4B-4bit", "2wikimqa")]["arms"]
     h4_arms = runs[("Qwen3.5-4B-4bit", "2wikimqa")]["arms"]
     h9_arms = runs[("Qwen3.5-9B-4bit", "2wikimqa")]["arms"]
 
     comp_methods = [
         ("Zero\n(0%)", "Zero-Refresh", "Zero-Refresh"),
-        ("EPIC\n(16+16)", "EPIC-Boundary (16+16)", "EPIC-Boundary (16+16)"),
-        ("CacheBlend\n(15%)", "CacheBlend (15%)", "CacheBlend-GDN (15%)"),
-        (
-            "QuerySelect\n/ Ours (15%)",
-            "QuerySelect (15%)",
-            "Ours (LowRank-int8, p=256, 15%)",
-        ),
+        ("EPIC\n(32 tok)", "EPIC-LegoLink (32 tok)", "EPIC-LegoLink (32 tok)"),
+        ("CacheBlend\n(15%)", "CacheBlend-Token (15%)", "CacheBlend-GDN (15%)"),
+        ("QuerySelect\n(15%)", "QuerySelect-Page (15%)", "QuerySelect-GDN (15%)"),
     ]
     xp = np.arange(len(comp_methods))
     wp = 0.26
     for idx_m, (m_lbl, arm_dict, is_pure, col) in enumerate(
         [
-            ("Qwen3-4B (Pure Transformer)", p_arms, True, "#1f77b4"),
+            ("Qwen3-4B (Transformer)", p_arms, True, "#1f77b4"),
             ("Qwen3.5-4B (3:1 Hybrid)", h4_arms, False, "#2ca02c"),
             ("Qwen3.5-9B (3:1 Hybrid)", h9_arms, False, "#f58518"),
         ]
@@ -284,33 +290,42 @@ def build_fig3_longbench(exp2: dict) -> None:
                 f"{rv:.0f}%",
                 ha="center",
                 va="bottom",
-                fontsize=6.9,
+                fontsize=6.8,
             )
 
     ax1.axhline(100.0, color="#333333", linestyle="--", linewidth=1.0)
     ax1.set_xticks(xp)
     ax1.set_xticklabels([c[0] for c in comp_methods])
-    ax1.set_ylabel("Normalized F1 Recovery (% of Full Prefill)")
-    ax1.set_title("(a) Transformer vs. Hybrid Recovery (2WikiMQA)")
+    ax1.set_ylabel("Normalized F1 (% of Full Prefill)")
+    ax1.set_title(f"(a) Recovery by Architecture (2WikiMQA, N={n_2w})")
     ax1.set_ylim(0, 118)
     ax1.grid(True, axis="y", linestyle=":", alpha=0.5)
-    ax1.legend(loc="upper left", frameon=True, facecolor="white", fontsize=7.4)
+    ax1.legend(loc="upper left", frameon=True, facecolor="white", fontsize=7.3)
 
-    # Panel (b): Qwen3.5-9B LongBench QA F1 with 95% Bootstrap CIs (2WikiMQA N=50 & MuSiQue N=30)
+    # Panel (b): Qwen3.5-9B QA F1 With vs Without State Transport (95% Bootstrap CIs)
     arm_keys = [
-        ("Zero-Refresh", "Zero\n(0%)"),
-        ("EPIC-Boundary (16+16)", "EPIC\n(16+16)"),
-        ("CacheBlend-GDN (15%)", "CB+GDN\n(15%)"),
-        ("QuerySelect-NoGDN (15%)", "QS-NoGDN\n(15%)"),
-        ("Ours (LowRank-int8, p=256, 15%)", "Ours\n(15%)"),
-        ("Full-Prefill", "Full\nPrefill"),
+        ("Zero-Refresh", "Zero"),
+        ("EPIC-LegoLink (32 tok)", "EPIC"),
+        ("CacheBlend-NoGDN (15%)", "CB\nNoGDN"),
+        ("CacheBlend-GDN (15%)", "CB\n+GDN"),
+        ("QuerySelect-NoGDN (15%)", "QS\nNoGDN"),
+        ("QuerySelect-GDN (15%)", "QS\n+GDN"),
+        ("Full-Prefill", "Full"),
     ]
     xb = np.arange(len(arm_keys))
-    wb = 0.36
+    wb = 0.37
     for s_idx, (ds_k, s_lbl, col) in enumerate(
         [
-            (("Qwen3.5-9B-4bit", "2wikimqa"), "2WikiMQA (6.2k tok, N=50)", "#f58518"),
-            (("Qwen3.5-9B-4bit", "musique"), "MuSiQue (15.9k tok, N=30)", "#e45756"),
+            (
+                ("Qwen3.5-9B-4bit", "2wikimqa"),
+                f"2WikiMQA (N={n_2w})",
+                "#f58518",
+            ),
+            (
+                ("Qwen3.5-9B-4bit", "musique"),
+                f"MuSiQue (N={n_mu})",
+                "#e45756",
+            ),
         ]
     ):
         ad = runs[ds_k]["arms"]
@@ -324,55 +339,80 @@ def build_fig3_longbench(exp2: dict) -> None:
             color=col,
             label=s_lbl,
             yerr=[err_lo, err_hi],
-            capsize=2.2,
+            capsize=2.0,
             error_kw={"elinewidth": 0.9, "alpha": 0.75},
         )
     ax2.set_xticks(xb)
-    ax2.set_xticklabels([lbl for _, lbl in arm_keys])
+    ax2.set_xticklabels([lbl for _, lbl in arm_keys], fontsize=7.6)
     ax2.set_ylabel("QA Token F1 (%, 95% Bootstrap CI)")
-    ax2.set_title("(b) Qwen3.5-9B Multi-Hop QA (95% CIs)")
-    ax2.set_ylim(0, 86)
+    ax2.set_title("(b) Qwen3.5-9B Transport & Selector Arms")
+    ax2.set_ylim(0, 82)
     ax2.grid(True, axis="y", linestyle=":", alpha=0.5)
-    ax2.legend(loc="upper left", frameon=True, facecolor="white", fontsize=7.5)
+    ax2.legend(loc="upper left", frameon=True, facecolor="white", fontsize=7.4)
 
-    # Panel (c): Matched-Subset Refresh Budget & Page-Stride Sweep (Qwen3.5-9B, N=25)
-    sweep = runs[("Qwen3.5-9B-4bit", "2wikimqa")]["pareto_sweep"]
-    for p_sz, col, mk in [(256, "#2ca02c", "o"), (512, "#1f77b4", "s")]:
-        pts = [s for s in sweep if s["page_size"] == p_sz]
-        pts.sort(key=lambda z: z["target_refresh_ratio"])
-        tx = [p["ttft_mean_ms"] for p in pts]
-        fy = [p["f1_mean"] for p in pts]
+    # Panel (c): Matched-Subset Interior Refresh Budget Sweep (r in 0..50%) Across All 3 Models
+    sweep_series = [
+        (
+            ("Qwen3-4B-4bit", "2wikimqa"),
+            256,
+            "Qwen3-4B Transf. (p=256)",
+            "#1f77b4",
+            "o",
+            "--",
+        ),
+        (
+            ("Qwen3.5-4B-4bit", "2wikimqa"),
+            256,
+            "Qwen3.5-4B Hybrid (p=256)",
+            "#2ca02c",
+            "s",
+            "-",
+        ),
+        (
+            ("Qwen3.5-9B-4bit", "2wikimqa"),
+            256,
+            "Qwen3.5-9B Hybrid (p=256)",
+            "#d62728",
+            "^",
+            "-",
+        ),
+        (
+            ("Qwen3.5-9B-4bit", "2wikimqa"),
+            512,
+            "Qwen3.5-9B Hybrid (p=512)",
+            "#9467bd",
+            "d",
+            ":",
+        ),
+    ]
+    for run_key, p_sz, lbl, col, mk, ls in sweep_series:
+        sw = [
+            s for s in runs[run_key].get("pareto_sweep", []) if s["page_size"] == p_sz
+        ]
+        if not sw:
+            continue
+        sw.sort(key=lambda z: z["target_refresh_ratio"])
+        xs = [100.0 * s["actual_recomp_frac"] for s in sw]
+        ys = [s["recovery_pct_of_full"] for s in sw]
         ax3.plot(
-            tx,
-            fy,
+            xs,
+            ys,
             color=col,
             marker=mk,
-            markersize=5.6,
-            linewidth=1.9,
-            label=f"Page size p={p_sz} (r=0..35%)",
+            markersize=5.0,
+            linestyle=ls,
+            linewidth=1.8,
+            label=lbl,
         )
-        for p in pts:
-            r_pct = round(100 * p["target_refresh_ratio"])
-            sp_f = p["speedup_vs_full"]
-            if r_pct in (0, 15, 35):
-                yo = 6 if p_sz == 256 else -12
-                ax3.annotate(
-                    f"r={r_pct}% ({sp_f:.1f}x)",
-                    (p["ttft_mean_ms"], p["f1_mean"]),
-                    textcoords="offset points",
-                    xytext=(-10 if r_pct == 35 else 4, yo),
-                    fontsize=7.3,
-                    color=col,
-                    fontweight="bold" if r_pct == 35 and p_sz == 256 else "normal",
-                )
 
-    ax3.set_xlabel("Mean Warm TTFT (ms, N=25 matched sweep)")
-    ax3.set_ylabel("2WikiMultihopQA F1 (%)")
-    ax3.set_title("(c) Refresh Ratio & Page-Size Sweep (9B)")
-    ax3.set_xlim(150, 2550)
-    ax3.set_ylim(22, 60)
+    ax3.axhline(100.0, color="#333333", linestyle="--", linewidth=0.9)
+    ax3.set_xlabel("Actual Recomputed Document Tokens (%)")
+    ax3.set_ylabel("F1 Recovery (% of Matched Full Prefill)")
+    ax3.set_title("(c) Interior Refresh Budget Sweep (2WikiMQA)")
+    ax3.set_xlim(-2, 54)
+    ax3.set_ylim(25, 115)
     ax3.grid(True, linestyle=":", alpha=0.5)
-    ax3.legend(loc="upper left", frameon=True, facecolor="white", fontsize=7.5)
+    ax3.legend(loc="lower right", frameon=True, facecolor="white", fontsize=7.2)
 
     fig.tight_layout()
     for ext in ("pdf", "png"):

@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 import mlx.core as mx
+import numpy as np
 from mlx import nn
 
 try:
@@ -37,6 +38,7 @@ LinkMode = Literal[
     "no_gdn_prop",
     "cacheblend",
     "cacheblend_no_gdn",
+    "cacheblend_token",
 ]
 
 
@@ -706,6 +708,8 @@ class LmfKvHybridEngine:
         self,
         arts: Sequence[CompiledDocumentArtifact],
         q_toks: Sequence[int],
+        *,
+        use_propagator: bool = True,
     ) -> tuple[set[tuple[int, int]], list[tuple[str, int, float]]]:
         """Score relocated pages using query-to-key attention at ``routing_attn_idx``."""
         if len(arts) <= 1 or not q_toks:
@@ -740,7 +744,7 @@ class LmfKvHybridEngine:
                             s_early,
                             page,
                             s_prev_tilde,
-                            use_propagator=True,
+                            use_propagator=use_propagator,
                             n_layers=n_early_lin,
                         )
                         assert page.conv_tail is not None
@@ -1094,6 +1098,176 @@ class LmfKvHybridEngine:
         c_s = mx.stack([c_work[i][0] for i in self.linear_indices], axis=0)
         return g_s, c_s
 
+    def _query_cacheblend_token_pure(
+        self,
+        arts: Sequence[CompiledDocumentArtifact],
+        q_toks: Sequence[int],
+        *,
+        t_start: float,
+        max_tokens: int,
+        return_logits: bool,
+    ) -> QueryOutcome:
+        """Exact sparse token-level CacheBlend (Yao et al., EuroSys 2025) for pure Transformers.
+
+        Runs Layer 0 exact across relocated chunks (using cached position-exact Layer-0 KV),
+        ranks individual relocated tokens by Layer-1 L2 key deviation, and recomputes only
+        the top ``refresh_ratio`` tokens sparsely across Layers ``1 .. L-1`` in-place.
+        """
+        if self.has_linear:
+            raise ValueError(
+                "Token-level sparse CacheBlend requires a pure-attention Transformer; "
+                "hybrid recurrent layers cannot skip isolated non-contiguous tokens."
+            )
+        doc_tok_total = sum(a.num_tokens for a in arts)
+        sys_len = len(self.sys_tokens)
+        off0 = sys_len + arts[0].num_tokens
+        total_ctx = sys_len + doc_tok_total
+        total_alloc = total_ctx + len(q_toks) + max_tokens + 16
+
+        c_work, _, _ = self._init_preallocated_work_cache(arts[0], total_alloc)
+        cur_pos = off0
+        reloc_toks: list[int] = []
+        for d_idx in range(1, len(arts)):
+            art = arts[d_idx]
+            reloc_toks.extend(art.tokens)
+            cur_pos = self._write_shifted_doc_slice_inplace(
+                c_work, art, 0, art.num_tokens, cur_pos
+            )
+
+        n_reloc = len(reloc_toks)
+        ratio = self.refresh_ratio if self.refresh_ratio is not None else 0.15
+        m_sel = 0
+
+        if n_reloc > 0 and ratio > 0.0:
+            # 1. Chunked Layer-0 pass over reloc_toks attending to exact Layer-0 KV
+            kv0 = KVCache()
+            _, nh_kv0, _, dh0 = self._sys_keys[0].shape
+            kv0.keys = mx.zeros(
+                (1, nh_kv0, total_ctx + 8, dh0), dtype=self._sys_keys.dtype
+            )
+            kv0.values = mx.zeros(
+                (1, nh_kv0, total_ctx + 8, dh0), dtype=self._sys_values.dtype
+            )
+            if sys_len > 0:
+                kv0.keys[..., :sys_len, :] = self._sys_keys[0]
+                kv0.values[..., :sys_len, :] = self._sys_values[0]
+            if arts[0].num_tokens > 0:
+                kv0.keys[..., sys_len:off0, :] = arts[0].first_pos_keys[0]
+                kv0.values[..., sys_len:off0, :] = arts[0].first_pos_values[0]
+            kv0.offset = off0
+
+            step = max(self.prefill_step_size, 64)
+            h1_chunks: list[mx.array] = []
+            k1_chunks: list[mx.array] = []
+            layer0 = self.text_model.layers[0]
+            layer1 = self.text_model.layers[1]
+            for st in range(0, n_reloc, step):
+                ch = reloc_toks[st : st + step]
+                h = self.text_model.embed_tokens(mx.array(ch)[None])
+                h = layer0(h, mask="causal" if len(ch) > 1 else None, cache=kv0)
+                h1_chunks.append(h)
+                _, kk1 = _project_q_and_k(layer1, h, offset=off0 + st)
+                k1_chunks.append(kk1)
+
+            h1_all = (
+                h1_chunks[0]
+                if len(h1_chunks) == 1
+                else mx.concatenate(h1_chunks, axis=1)
+            )
+            k1_live = (
+                k1_chunks[0]
+                if len(k1_chunks) == 1
+                else mx.concatenate(k1_chunks, axis=2)
+            ).astype(mx.float32)
+            k1_cached = c_work[1].keys[..., off0:total_ctx, :].astype(mx.float32)
+            dev = mx.mean(mx.linalg.norm(k1_live - k1_cached, axis=-1), axis=(0, 1))
+            mx.eval(dev)
+            dev_np = np.array(dev)
+
+            m_sel = max(1, min(n_reloc, round(ratio * n_reloc)))
+            sel_rel = np.sort(np.argpartition(dev_np, -m_sel)[-m_sel:])
+            sel_rel_mx = mx.array(sel_rel.tolist())
+            sel_abs_mx = mx.array((sel_rel + off0).tolist())
+
+            h_sel = h1_all[:, sel_rel_mx, :]
+            half = self.rotary_dim // 2
+            freq_seq = mx.arange(0, half, dtype=mx.float32) / float(half)
+            inv_freq = float(self.rope_theta) ** (-freq_seq)
+            angles = sel_abs_mx.astype(mx.float32)[:, None] * inv_freq[None, :]
+            cos_s = mx.cos(angles)[None, None, :, :]
+            sin_s = mx.sin(angles)[None, None, :, :]
+
+            def _apply_sparse_rope(x: mx.array) -> mx.array:
+                orig_dt = x.dtype
+                xr = x[..., : self.rotary_dim].astype(mx.float32)
+                xp = x[..., self.rotary_dim :]
+                x1, x2 = xr[..., :half], xr[..., half:]
+                rot = mx.concatenate(
+                    [x1 * cos_s - x2 * sin_s, x2 * cos_s + x1 * sin_s], axis=-1
+                ).astype(orig_dt)
+                return mx.concatenate([rot, xp], axis=-1) if xp.shape[-1] > 0 else rot
+
+            k_pos_all = mx.arange(0, total_ctx)[None, :]
+            mask_sel = (k_pos_all <= sel_abs_mx[:, None])[None, None, :, :]
+
+            for l_idx in range(1, len(self.text_model.layers)):
+                lyr = self.text_model.layers[l_idx]
+                fa = lyr.self_attn
+                nh, nkv = _attn_head_counts(fa)
+                norm_s = lyr.input_layernorm(h_sel)
+                ks_raw = fa.k_proj(norm_s).reshape(1, m_sel, nkv, -1)
+                head_dim = ks_raw.shape[-1]
+                q_raw = fa.q_proj(norm_s)
+                if q_raw.shape[-1] == 2 * nh * head_dim:
+                    qs_raw, q_gate = mx.split(
+                        q_raw.reshape(1, m_sel, nh, -1), 2, axis=-1
+                    )
+                else:
+                    qs_raw = q_raw.reshape(1, m_sel, nh, -1)
+                    q_gate = None
+                vs = fa.v_proj(norm_s).reshape(1, m_sel, nkv, -1).transpose(0, 2, 1, 3)
+                if hasattr(fa, "q_norm") and fa.q_norm is not None:
+                    qs_raw = fa.q_norm(qs_raw)
+                if hasattr(fa, "k_norm") and fa.k_norm is not None:
+                    ks_raw = fa.k_norm(ks_raw)
+                qs = _apply_sparse_rope(qs_raw.transpose(0, 2, 1, 3))
+                ks = _apply_sparse_rope(ks_raw.transpose(0, 2, 1, 3))
+
+                c_work[l_idx].keys[..., sel_abs_mx, :] = ks
+                c_work[l_idx].values[..., sel_abs_mx, :] = vs
+                k_full = c_work[l_idx].keys[..., :total_ctx, :]
+                v_full = c_work[l_idx].values[..., :total_ctx, :]
+                attn_s = mx.fast.scaled_dot_product_attention(
+                    qs, k_full, v_full, scale=fa.scale, mask=mask_sel
+                ).transpose(0, 2, 1, 3)
+                if q_gate is not None:
+                    attn_s = attn_s * mx.sigmoid(q_gate)
+                os_out = fa.o_proj(attn_s.reshape(1, m_sel, -1))
+                h_sel = h_sel + os_out
+                h_sel = h_sel + lyr.mlp(lyr.post_attention_layernorm(h_sel))
+
+        logits = self._run_model_chunked(q_toks, c_work)[:, -1:, :]
+        mx.eval(logits)
+        ttft_ms = (time.perf_counter() - t_start) * 1000.0
+        fastforwarded = doc_tok_total - m_sel
+        self.stats.live_prefilled_doc_tokens += m_sel
+        self.stats.fastforwarded_doc_tokens += fastforwarded
+        self.stats.query_prefilled_tokens += len(q_toks)
+        ans, ids = self._greedy_decode_from_logits(logits, c_work, max_tokens)
+        total_ms = (time.perf_counter() - t_start) * 1000.0
+        return QueryOutcome(
+            answer_text=ans,
+            output_token_ids=ids,
+            ttft_ms=ttft_ms,
+            total_ms=total_ms,
+            doc_tokens_total=doc_tok_total,
+            doc_tokens_recomputed=m_sel,
+            doc_tokens_fastforwarded=fastforwarded,
+            source="tier1_linked",
+            selected_pages=[],
+            final_logits=logits if return_logits else None,
+        )
+
     def query(
         self,
         principal: str,
@@ -1139,18 +1313,27 @@ class LmfKvHybridEngine:
         selected_log: list[tuple[str, int, float]] = []
         use_prop = True
 
+        if mode == "cacheblend_token":
+            return self._query_cacheblend_token_pure(
+                arts,
+                q_toks,
+                t_start=t_start,
+                max_tokens=max_tokens,
+                return_logits=return_logits,
+            )
+
         if len(arts) > 1:
             if mode == "zero":
                 selected_set = set()
                 use_prop = True
             elif mode == "no_gdn_prop":
                 selected_set, selected_log = self._select_pages_at_first_attn(
-                    arts, q_toks
+                    arts, q_toks, use_propagator=False
                 )
                 use_prop = False
             elif mode == "full":
                 selected_set, selected_log = self._select_pages_at_first_attn(
-                    arts, q_toks
+                    arts, q_toks, use_propagator=True
                 )
                 use_prop = True
             elif mode == "cacheblend":
@@ -1186,7 +1369,7 @@ class LmfKvHybridEngine:
                 extra_tokens=len(q_toks) + max_tokens + 16,
             )
             self.stats.fastforwarded_doc_tokens += doc_tok_total
-            logits = self._run_model_chunked(q_toks, c_work)
+            logits = self._run_model_chunked(q_toks, c_work)[:, -1:, :]
             mx.eval(logits)
             ttft_ms = (time.perf_counter() - t_start) * 1000.0
             self.stats.query_prefilled_tokens += len(q_toks)
@@ -1221,63 +1404,45 @@ class LmfKvHybridEngine:
 
         if len(arts) > 1:
             if mode == "boundary":
+                # Faithful EPIC / LegoLink (Hu et al., ICML 2025): refresh the leading
+                # boundary_tokens initial attention-sink tokens of each relocated chunk,
+                # fast-forward the remaining chunk KV, and transport pre-chunk GDN state once.
                 b_tok = self.boundary_tokens
                 for d_idx in range(1, len(arts)):
                     art = arts[d_idx]
-                    pages = list(art.pages)
-                    if art.num_tokens <= 2 * b_tok or len(pages) < 1:
+                    head_n = min(b_tok, art.num_tokens)
+                    if head_n >= art.num_tokens or len(art.pages) < 1:
                         self._run_model_chunked(art.tokens, c_work)
                         cur_pos += art.num_tokens
                         recomputed += art.num_tokens
                         if self.has_linear:
                             gdn_S, conv_S = self._get_gdn_from_work_cache(c_work)
                     else:
-                        # Refresh head b_tok tokens live
-                        head_n = min(b_tok, pages[0].num_tokens)
-                        tail_n = min(b_tok, pages[-1].num_tokens)
-                        if len(pages) == 1 and head_n + tail_n >= pages[0].num_tokens:
-                            self._run_model_chunked(art.tokens, c_work)
-                            cur_pos += art.num_tokens
-                            recomputed += art.num_tokens
-                            if self.has_linear:
-                                gdn_S, conv_S = self._get_gdn_from_work_cache(c_work)
-                            continue
-
-                        head_toks = art.tokens[:head_n]
-                        self._run_model_chunked(head_toks, c_work)
-                        cur_pos += head_n
-                        recomputed += head_n
+                        s_before_doc = gdn_S
+                        if head_n > 0:
+                            self._run_model_chunked(art.tokens[:head_n], c_work)
+                            cur_pos += head_n
+                            recomputed += head_n
+                        cur_pos = self._write_shifted_doc_slice_inplace(
+                            c_work, art, head_n, art.num_tokens, cur_pos
+                        )
                         if self.has_linear:
-                            gdn_S, conv_S = self._get_gdn_from_work_cache(c_work)
-
-                        # Fast-forward interior [head_n : art.num_tokens - tail_n]
-                        mid_st = head_n
-                        mid_en = art.num_tokens - tail_n
-                        if mid_en > mid_st:
-                            cur_pos = self._write_shifted_doc_slice_inplace(
-                                c_work, art, mid_st, mid_en, cur_pos
+                            assert (
+                                s_before_doc is not None and self._sys_gdn_S is not None
                             )
-                            if self.has_linear:
-                                assert gdn_S is not None and self._sys_gdn_S is not None
-                                s_prev_tilde = self._sys_gdn_S
-                                for page in pages:
-                                    gdn_S, s_prev_tilde = advance_page_gdn(
-                                        gdn_S,
-                                        page,
-                                        s_prev_tilde,
-                                        use_propagator=True,
-                                    )
-                                assert pages[-1].conv_tail is not None
-                                conv_S = pages[-1].conv_tail
-                                self._set_gdn_on_work_cache(c_work, gdn_S, conv_S)
-
-                        if tail_n > 0:
-                            tail_toks = art.tokens[art.num_tokens - tail_n :]
-                            self._run_model_chunked(tail_toks, c_work)
-                            cur_pos += len(tail_toks)
-                            recomputed += len(tail_toks)
-                            if self.has_linear:
-                                gdn_S, conv_S = self._get_gdn_from_work_cache(c_work)
+                            s_cur = s_before_doc
+                            s_prev_tilde = self._sys_gdn_S
+                            for page in art.pages:
+                                s_cur, s_prev_tilde = advance_page_gdn(
+                                    s_cur,
+                                    page,
+                                    s_prev_tilde,
+                                    use_propagator=use_prop,
+                                )
+                            assert art.pages[-1].conv_tail is not None
+                            gdn_S = s_cur
+                            conv_S = art.pages[-1].conv_tail
+                            self._set_gdn_on_work_cache(c_work, gdn_S, conv_S)
             else:
                 for d_idx in range(1, len(arts)):
                     art = arts[d_idx]
@@ -1357,7 +1522,7 @@ class LmfKvHybridEngine:
             while len(self._tier2) > self.max_tier2_entries:
                 self._tier2.popitem(last=False)
 
-        logits = self._run_model_chunked(q_toks, c_work)
+        logits = self._run_model_chunked(q_toks, c_work)[:, -1:, :]
         mx.eval(logits)
         ttft_ms = (time.perf_counter() - t_start) * 1000.0
 
@@ -1547,13 +1712,23 @@ class PrefixBaselineEngine:
                 self._store_prefix(key, c_work)
             logits = self._run_chunked(q_toks, c_work)
         else:
-            # Stream all remaining uncached document tokens + query tokens in one pre-allocated pass!
+            # Align the first-passage chunk boundary with prewarm_document(d_0) so
+            # Full-Prefill and first-passage Prefix-Only share identical bfloat16 chunk steps.
+            start_idx = best_k
+            if best_k == 0 and len(doc_tok_lists) > 0 and doc_tok_lists[0]:
+                logits = self._run_chunked(doc_tok_lists[0], c_work)
+                start_idx = 1
+            else:
+                logits = None
             rem_toks: list[int] = []
-            for idx in range(best_k, len(doc_ids)):
+            for idx in range(start_idx, len(doc_ids)):
                 rem_toks.extend(doc_tok_lists[idx])
             rem_toks.extend(q_toks)
-            logits = self._run_chunked(rem_toks, c_work)
+            if rem_toks:
+                logits = self._run_chunked(rem_toks, c_work)
+            assert logits is not None
 
+        logits = logits[:, -1:, :]
         mx.eval(logits)
         ttft_ms = (time.perf_counter() - t0) * 1000.0
 

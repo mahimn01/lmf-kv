@@ -7,6 +7,7 @@ from __future__ import annotations
 import glob
 import json
 import os
+import re
 import time
 import zipfile
 from pathlib import Path
@@ -27,17 +28,32 @@ ROOT = Path(__file__).resolve().parents[1]
 RESULTS_DIR = ROOT / "experiments" / "results"
 RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
+# Identical LongBench extractive QA prompt framing as Experiment 2 (zero setup mismatch)
 SYS_PROMPT = (
-    "Answer the question concisely using only the provided passages. "
-    "Give only the short entity, date, number, or yes/no answer.\n\n"
+    "<|im_start|>system\n"
+    "Answer the question based on the given passages. Only give me the answer "
+    "using the exact words from the passages and do not output any other words.<|im_end|>\n"
+    "<|im_start|>user\nThe following are given passages.\n\n"
 )
 
 
+def format_query_suffix(question: str) -> str:
+    return (
+        "\nAnswer the question based on the given passages. Only give me the answer "
+        "and do not output any other words.\n"
+        f"Question: {question.strip()}\n"
+        "Answer:<|im_end|>\n"
+        "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    )
+
+
 def split_longbench_passages(context: str) -> list[str]:
-    parts = [p.strip() for p in context.split("Passage ") if p.strip()]
+    raw_parts = re.split(r"Passage\s+\d+:\s*\n?", context)
     out: list[str] = []
-    for p in parts:
-        out.append("Passage " + p + "\n\n")
+    for p in raw_parts:
+        ps = p.strip()
+        if ps:
+            out.append(f"[Passage]\n{ps}\n\n")
     return out
 
 
@@ -160,6 +176,8 @@ def run_drift_across_models(examples: list[dict[str, Any]]) -> dict[str, Any]:
             arr = np.array(spatial_acc[lid], dtype=np.float64)
             spatial_summary[str(lid)] = [round(float(x), 4) for x in arr.mean(axis=0)]
 
+        deep_rows = [r for r in layer_summary if r["depth_frac"] >= 0.5]
+        deep_mean = round(float(np.mean([r["key_rel_l2_mean"] for r in deep_rows])), 4)
         out[label] = {
             "repo_id": repo_id,
             "arch_kind": arch_kind,
@@ -167,6 +185,9 @@ def run_drift_across_models(examples: list[dict[str, Any]]) -> dict[str, Any]:
             "num_attn_layers": len(eng.attn_indices),
             "num_linear_layers": len(eng.linear_indices),
             "n_examples": len(examples),
+            "deep_half_key_rel_l2_mean": deep_mean,
+            "final_layer_key_rel_l2_mean": layer_summary[-1]["key_rel_l2_mean"],
+            "peak_key_rel_l2_mean": max(r["key_rel_l2_mean"] for r in layer_summary),
             "layerwise": layer_summary,
             "spatial_bin_centers": bin_centers,
             "spatial_key_drift_by_layer": spatial_summary,
@@ -174,7 +195,7 @@ def run_drift_across_models(examples: list[dict[str, Any]]) -> dict[str, Any]:
         print(
             f"  {label}: first/last attn key drift = "
             f"{layer_summary[0]['key_rel_l2_mean']:.3f} -> {layer_summary[-1]['key_rel_l2_mean']:.3f} "
-            f"(peak={max(r['key_rel_l2_mean'] for r in layer_summary):.3f})",
+            f"(deep-half mean={deep_mean:.3f}, peak={max(r['key_rel_l2_mean'] for r in layer_summary):.3f})",
             flush=True,
         )
         del eng, model, tok
@@ -257,10 +278,11 @@ def run_gdn_compression_study(examples: list[dict[str, Any]]) -> dict[str, Any]:
     )
 
     ref_logits_list: list[mx.array] = []
+    dense_logits_list: list[mx.array] = []
     eval_queries: list[tuple[list[str], list[str], str]] = []
     rng = np.random.default_rng(202)
 
-    for q_i, ex in enumerate(examples[:10]):
+    for q_i, ex in enumerate(examples[:20]):
         ps = ex["passages"][:10]
         perm = rng.permutation(len(ps))
         dids = []
@@ -272,11 +294,12 @@ def run_gdn_compression_study(examples: list[dict[str, Any]]) -> dict[str, Any]:
             full_base.put_document(did, txt)
             dids.append(did)
             p_texts.append(txt)
-        q_suf = f"Question: {ex['input']}\nAnswer:"
+        q_suf = format_query_suffix(ex["input"])
         out_ref = full_base.query("u0", dids, q_suf, max_tokens=1, return_logits=True)
         assert out_ref.final_logits is not None
         ref_logits_list.append(out_ref.final_logits)
         eval_queries.append((dids, p_texts, q_suf))
+        full_base._docs.clear()
 
     storage_comparison = []
     for cfg_name, p_sz, g_mode, l_mode in configs:
@@ -294,13 +317,23 @@ def run_gdn_compression_study(examples: list[dict[str, Any]]) -> dict[str, Any]:
             active_threshold=0.01,
             enable_tier2=False,
         )
+        # Warmup once
+        acl_c.set_doc_acl("w0", {"g0"})
+        eng_c.put_document("w0", "[Passage]\nWarmup.\n\n")
+        _ = eng_c.query("u0", ["w0"], format_query_suffix("Warmup?"), max_tokens=1)
+        eng_c._tier1.clear()
+        eng_c._docs.clear()
+
         kls = []
+        kls_vs_dense = []
         ttfts = []
         kv_bytes_total = 0
         gdn_bytes_total = 0
         tok_total = 0
 
-        for (dids, p_texts, q_suf), ref_l in zip(eval_queries, ref_logits_list):
+        for q_idx_c, ((dids, p_texts, q_suf), ref_l) in enumerate(
+            zip(eval_queries, ref_logits_list)
+        ):
             for did, txt in zip(dids, p_texts):
                 acl_c.set_doc_acl(did, {"g0"})
                 eng_c.put_document(did, txt)
@@ -311,13 +344,19 @@ def run_gdn_compression_study(examples: list[dict[str, Any]]) -> dict[str, Any]:
                 "u0",
                 dids,
                 q_suf,
-                mode=l_mode,
+                mode=l_mode,  # type: ignore[arg-type]
                 max_tokens=1,
-                return_logits=True,  # type: ignore[arg-type]
+                return_logits=True,
             )
             assert out_c.final_logits is not None
+            if cfg_name == "dense_256":
+                dense_logits_list.append(out_c.final_logits)
             tok_total += out_c.doc_tokens_total
             kls.append(kl_from_logits(ref_l, out_c.final_logits))
+            if q_idx_c < len(dense_logits_list):
+                kls_vs_dense.append(
+                    kl_from_logits(dense_logits_list[q_idx_c], out_c.final_logits)
+                )
             ttfts.append(out_c.ttft_ms)
             eng_c._tier1.clear()
             eng_c._docs.clear()
@@ -336,13 +375,20 @@ def run_gdn_compression_study(examples: list[dict[str, Any]]) -> dict[str, Any]:
             "gdn_to_kv_ratio": round(gdn_bytes_total / max(kv_bytes_total, 1), 3),
             "mean_first_tok_kl": round(float(np.mean(kls)), 5),
             "median_first_tok_kl": round(float(np.median(kls)), 5),
+            "mean_kl_vs_dense_256": round(float(np.mean(kls_vs_dense)), 5)
+            if kls_vs_dense
+            else 0.0,
+            "median_kl_vs_dense_256": round(float(np.median(kls_vs_dense)), 5)
+            if kls_vs_dense
+            else 0.0,
             "mean_warm_ttft_ms": round(float(np.mean(ttfts)), 1),
         }
         storage_comparison.append(row_res)
         print(
             f"  {cfg_name:22s}: GDN/KV={row_res['gdn_to_kv_ratio']:.2f}x "
             f"({row_res['gdn_mb_per_1k_tok']:.1f} vs {row_res['kv_mb_per_1k_tok']:.1f} MB/1k tok), "
-            f"KL={row_res['mean_first_tok_kl']:.5f}, TTFT={row_res['mean_warm_ttft_ms']:.1f} ms",
+            f"KL_full={row_res['mean_first_tok_kl']:.4f} (med={row_res['median_first_tok_kl']:.4f}), "
+            f"KL_dense={row_res['mean_kl_vs_dense_256']:.4f}, TTFT={row_res['mean_warm_ttft_ms']:.1f} ms",
             flush=True,
         )
         del eng_c
@@ -358,8 +404,8 @@ def run_gdn_compression_study(examples: list[dict[str, Any]]) -> dict[str, Any]:
 
 def main() -> None:
     t0 = time.time()
-    examples = load_longbench_examples("2wikimqa", limit=12, seed=2026)
-    drift_res = run_drift_across_models(examples)
+    examples = load_longbench_examples("2wikimqa", limit=20, seed=2026)
+    drift_res = run_drift_across_models(examples[:16])
     comp_res = run_gdn_compression_study(examples)
 
     payload = {

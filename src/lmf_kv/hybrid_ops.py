@@ -51,6 +51,20 @@ def rope_shift_keys(
     return rotated
 
 
+_OMEGA_CACHE: dict[tuple[int, int], mx.array] = {}
+
+
+def _get_subspace_omega(d_k: int, k_sub: int) -> mx.array:
+    key = (d_k, k_sub)
+    om = _OMEGA_CACHE.get(key)
+    if om is None:
+        arr = np.random.default_rng(0).standard_normal((d_k, k_sub)).astype(np.float32)
+        om = mx.array(arr)
+        mx.eval(om)
+        _OMEGA_CACHE[key] = om
+    return om
+
+
 def quantize_int8_per_row(x: mx.array) -> tuple[mx.array, mx.array]:
     """Symmetric per-row int8 quantization returning ``(q_int8, scale_fp16)``."""
     xf = x.astype(mx.float32)
@@ -128,11 +142,16 @@ class CompressedGdnPage:
         s_q, s_sc = quantize_int8_per_row(s_exit)
         l_lin, _, h_v, d_k, _ = gdn_P.shape
         n_heads = l_lin * h_v
-        p_np = np.array(gdn_P.astype(mx.float32)).reshape(n_heads, d_k, d_k)
-        rms = np.linalg.norm(p_np, axis=(-2, -1)) / np.sqrt(float(d_k))
-        gammas = np.trace(p_np, axis1=-2, axis2=-1) / float(d_k)
-        active_mask = rms >= active_threshold
-        gammas_masked = np.where(active_mask, gammas, 0.0).astype(np.float16)
+        p_f32 = gdn_P.astype(mx.float32).reshape(n_heads, d_k, d_k)
+        rms_mx = mx.sqrt(mx.sum(p_f32 * p_f32, axis=(-2, -1)) / float(d_k))
+        diag_idx = mx.arange(d_k)
+        gammas_mx = mx.mean(p_f32[:, diag_idx, diag_idx], axis=-1)
+        mx.eval(rms_mx, gammas_mx)
+
+        rms_np = np.array(rms_mx)
+        gammas_np = np.array(gammas_mx)
+        active_mask = rms_np >= active_threshold
+        gammas_masked = np.where(active_mask, gammas_np, 0.0).astype(np.float16)
         gamma_mx = mx.array(gammas_masked)
 
         if mode == "scalar_int8" or not np.any(active_mask):
@@ -145,19 +164,58 @@ class CompressedGdnPage:
             )
 
         act_indices = np.nonzero(active_mask)[0].astype(np.int32)
-        p_act = p_np[act_indices]
-        g_act = gammas[act_indices][:, None, None]
-        delta = p_act - g_act * np.eye(d_k, dtype=np.float32)[None, :, :]
-        r_eff = min(rank, d_k)
-        u_svd, s_svd, vt_svd = np.linalg.svd(delta, full_matrices=False)
-        sqrt_s = np.sqrt(np.maximum(s_svd[:, :r_eff], 0.0))
-        l_fac = u_svd[:, :, :r_eff] * sqrt_s[:, None, :]  # [K_act, D_k, r]
-        r_fac = sqrt_s[:, :, None] * vt_svd[:, :r_eff, :]  # [K_act, r, D_k]
-
-        l_q, l_sc = quantize_int8_per_row(mx.array(l_fac))
-        r_q, r_sc = quantize_int8_per_row(mx.array(r_fac))
         act_mx = mx.array(act_indices)
         act_tup = tuple(int(x) for x in act_indices)
+        r_eff = min(rank, d_k)
+        k_sub = r_eff + 8
+
+        p_act = p_f32[act_mx]
+        g_act = mx.array(gammas_np[act_indices], dtype=mx.float32)[:, None, None]
+        delta_mx = p_act - g_act * mx.eye(d_k, dtype=mx.float32)[None, :, :]
+
+        if k_sub < d_k:
+            # Pure-MLX GPU 2-step Cholesky-QR subspace iteration + tiny k_sub x k_sub eigh (~30x faster than host SVD)
+            omega = _get_subspace_omega(d_k, k_sub)
+            dt = delta_mx.transpose(0, 2, 1)
+            y = delta_mx @ omega  # [K_act, d_k, k_sub]
+            eye_k = mx.eye(k_sub, dtype=mx.float32)[None, :, :] * 1e-6
+            for _ in range(2):
+                gram = y.transpose(0, 2, 1) @ y + eye_k
+                chol = mx.linalg.cholesky(gram, stream=mx.cpu)
+                cinv = mx.linalg.tri_inv(chol, upper=False, stream=mx.cpu)
+                q = y @ cinv.transpose(0, 2, 1)
+                z = dt @ q
+                gram_z = z.transpose(0, 2, 1) @ z + eye_k
+                chol_z = mx.linalg.cholesky(gram_z, stream=mx.cpu)
+                cinv_z = mx.linalg.tri_inv(chol_z, upper=False, stream=mx.cpu)
+                qz = z @ cinv_z.transpose(0, 2, 1)
+                y = delta_mx @ qz
+            gram = y.transpose(0, 2, 1) @ y + eye_k
+            chol = mx.linalg.cholesky(gram, stream=mx.cpu)
+            cinv = mx.linalg.tri_inv(chol, upper=False, stream=mx.cpu)
+            q = y @ cinv.transpose(0, 2, 1)  # [K_act, d_k, k_sub]
+            b_small = q.transpose(0, 2, 1) @ delta_mx  # [K_act, k_sub, d_k]
+            bbt = b_small @ b_small.transpose(0, 2, 1)  # [K_act, k_sub, k_sub]
+            evals, evecs = mx.linalg.eigh(bbt, stream=mx.cpu)
+            top_idx = mx.arange(k_sub - 1, k_sub - 1 - r_eff, -1)
+            evals_r = mx.maximum(evals[:, top_idx], 1e-12)
+            s_r = mx.sqrt(evals_r)  # [K_act, r_eff]
+            ub_r = evecs[:, :, top_idx]  # [K_act, k_sub, r_eff]
+            u_r = q @ ub_r  # [K_act, d_k, r_eff]
+            vt_r = (ub_r.transpose(0, 2, 1) @ b_small) / s_r[:, :, None]
+            sqrt_s = mx.sqrt(s_r)
+            l_fac_mx = u_r * sqrt_s[:, None, :]
+            r_fac_mx = sqrt_s[:, :, None] * vt_r
+        else:
+            mx.eval(delta_mx)
+            delta_np = np.array(delta_mx)
+            u_svd, s_svd, vt_svd = np.linalg.svd(delta_np, full_matrices=False)
+            sqrt_s_np = np.sqrt(np.maximum(s_svd[:, :r_eff], 0.0))
+            l_fac_mx = mx.array(u_svd[:, :, :r_eff] * sqrt_s_np[:, None, :])
+            r_fac_mx = mx.array(sqrt_s_np[:, :, None] * vt_svd[:, :r_eff, :])
+
+        l_q, l_sc = quantize_int8_per_row(l_fac_mx)
+        r_q, r_sc = quantize_int8_per_row(r_fac_mx)
         mx.eval(s_q, s_sc, gamma_mx, act_mx, l_q, l_sc, r_q, r_sc)
         return cls(
             mode="lowrank_int8",

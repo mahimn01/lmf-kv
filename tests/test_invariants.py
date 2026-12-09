@@ -617,9 +617,104 @@ def test_hybrid_engine_zero_unauthorized_lookups_version_purge_and_all_link_mode
     eng_pure.put_document("d2", txt2)
     assert eng_pure.has_linear is False
     assert eng_pure.tier1_gdn_nbytes == 0
-    for m in ("full", "zero", "boundary", "cacheblend"):
+    for m in ("full", "zero", "boundary", "cacheblend", "cacheblend_token"):
         out_p = eng_pure.query("alice", ["d2", "d1"], "?Pure", mode=m, max_tokens=4)
         assert out_p.source == "tier1_linked"
+
+    # Token-level sparse CacheBlend rejects hybrid recurrent models cleanly
+    with pytest.raises(ValueError):
+        eng.query("alice", ["d2", "d1"], "?Bad", mode="cacheblend_token", max_tokens=2)
+
+    # At 100% token refresh, sparse CacheBlend matches full-prefill logits closely
+    eng_pure.refresh_ratio = 1.0
+    out_cb100 = eng_pure.query(
+        "alice",
+        ["d2", "d1"],
+        "?Pure",
+        mode="cacheblend_token",
+        max_tokens=4,
+        return_logits=True,
+    )
+    base_pure_full = PrefixBaselineEngine(
+        pure_model,
+        tok,
+        acl,
+        system_prefix="SYS:",
+        per_principal_salt=True,
+        max_entries=0,
+        store_new_prefixes=False,
+        prefill_step_size=64,
+    )
+    base_pure_pref = PrefixBaselineEngine(
+        pure_model,
+        tok,
+        acl,
+        system_prefix="SYS:",
+        per_principal_salt=False,
+        max_entries=4,
+        store_new_prefixes=False,
+        prefill_step_size=64,
+    )
+    for b_e in (base_pure_full, base_pure_pref):
+        b_e.put_document("d1", txt1)
+        b_e.put_document("d2", txt2)
+    base_pure_pref.prewarm_document("alice", "d2")
+    out_pf_full = base_pure_full.query(
+        "alice", ["d2", "d1"], "?Pure", max_tokens=4, return_logits=True
+    )
+    out_pf_pref = base_pure_pref.query(
+        "alice", ["d2", "d1"], "?Pure", max_tokens=4, return_logits=True
+    )
+    # First-passage Prefix-Only matches Full-Prefill bit-identically (0.0 noise floor)!
+    assert out_pf_pref.output_token_ids == out_pf_full.output_token_ids
+    assert (
+        float(
+            mx.max(mx.abs(out_pf_pref.final_logits - out_pf_full.final_logits)).item()
+        )
+        == 0.0
+    )
+    assert out_cb100.output_token_ids == out_pf_full.output_token_ids
+    assert (
+        float(
+            mx.max(
+                mx.abs(
+                    out_cb100.final_logits[:, -1, :]
+                    - out_pf_full.final_logits[:, -1, :]
+                )
+            ).item()
+        )
+        < 1e-3
+    )
+
+    # EPIC / LegoLink boundary mode refreshes only leading boundary_tokens (4), never tail-double-counting
+    out_b = eng.query(
+        "alice", ["d1", "d2"], "?BoundCheck", mode="boundary", max_tokens=2
+    )
+    assert out_b.source == "tier1_linked"
+    assert out_b.doc_tokens_recomputed == 4
+
+    # GPU Cholesky-QR subspace low-rank path (k_sub = r + 8 < d_k, e.g. d_k=64, r=8)
+    from lmf_kv.hybrid_ops import CompressedGdnPage
+
+    mx.random.seed(99)
+    s_ex_test = mx.random.normal((2, 1, 4, 64, 64)).astype(mx.float32) * 0.2
+    u_l = mx.random.normal((2, 1, 4, 64, 8)).astype(mx.float32) * 0.3
+    v_r = mx.random.normal((2, 1, 4, 8, 64)).astype(mx.float32) * 0.3
+    p_test = mx.broadcast_to(0.5 * mx.eye(64, dtype=mx.float32), (2, 1, 4, 64, 64)) + (
+        u_l @ v_r
+    )
+    comp_page = CompressedGdnPage.from_dense(
+        s_ex_test, p_test, mode="lowrank_int8", rank=8, active_threshold=0.01
+    )
+    s_in_test = mx.random.normal((2, 1, 4, 64, 64)).astype(mx.float32) * 0.2
+    s_prev_test = mx.zeros_like(s_ex_test)
+    s_approx, _ = comp_page.apply(s_in_test, s_prev_test, use_propagator=True)
+    s_exact = s_ex_test + (s_in_test - s_prev_test) @ p_test
+    mx.eval(s_approx, s_exact)
+    rel_err = float(
+        (mx.linalg.norm(s_approx - s_exact) / mx.linalg.norm(s_exact)).item()
+    )
+    assert rel_err < 0.03
 
     # 6. Layer-wise KV drift helper runs cleanly
     drift = measure_layerwise_kv_drift(eng, ["d1", "d2"], "alice")
@@ -628,7 +723,7 @@ def test_hybrid_engine_zero_unauthorized_lookups_version_purge_and_all_link_mode
     assert len(drift_pure) == 3 and drift_pure[0]["key_rel_l2_drift"] == 0.0
 
     # 7. Version update purges both Tier-1 and Tier-2 entries for d2 immediately
-    assert len(eng._tier2) == 6
+    assert len(eng._tier2) == 7
     eng.put_document("d2", txt2 + "_UPDATED_V2")
     assert len(eng._tier2) == 0
     res_v2 = eng.query("bob", ["d2", "d1"], "?AfterUpdate", mode="full", max_tokens=4)
