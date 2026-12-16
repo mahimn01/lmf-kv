@@ -1,7 +1,7 @@
 """Generate publication-grade vector figures for LMF-KV v2 (unquantized bfloat16 H100/H200).
 
 Uses TrueType fonts exclusively (pdf.fonttype = 42, zero Type-3 fonts), 1:1 width sizing
-against workshop_2027.sty (6.5 in) so placed labels remain >= 7.8pt, and blank PDF metadata.
+against workshop_2027.sty (6.5 in), and blank PDF metadata.
 """
 
 from __future__ import annotations
@@ -140,50 +140,69 @@ def make_fig2(exp1: dict[str, Any], exp2: dict[str, Any], geom: dict[str, Any], 
         ("Qwen3.5-9B-bf16", "#154360", "#145a32", "s"),
     ):
         by_c = {r["config"]: r for r in exp1["models"][m_lbl]["fixed_selection_compression"]}
-        pg_order = ["page256_dense_bf16", "page256_lowrank32_int8", "page256_lowrank16_int8", "page256_lowrank8_int8", "page256_lowrank4_int8", "page256_scalar_int8"]
+        # Rank curve: Dense -> LR32 -> LR16 -> LR8 -> LR4 (5 connected rank-compression modes)
+        pg_order = ["page256_dense_bf16", "page256_lowrank32_int8", "page256_lowrank16_int8", "page256_lowrank8_int8", "page256_lowrank4_int8"]
         px = [by_c[c]["gdn_total_mib_per_1k"] for c in pg_order]
         py = [by_c[c]["kl_vs_dense_ref_mean"] for c in pg_order]
         tag = "4B" if "4B" in m_lbl else "9B"
-        ax1.plot(px, py, color=col_pg, marker=mk, markersize=4.4, linewidth=1.4, linestyle="-" if tag == "4B" else "--", label=f"{tag} Page (vs Pg-D)")
+        ax1.plot(px, py, color=col_pg, marker=mk, markersize=4.2, linewidth=1.35, linestyle="-" if tag == "4B" else "--", label=f"{tag} Page (vs Pg-D)")
+        # Unconnected zero-residual / zero-P page modes (do not imply interpolated rank trajectory)
+        sc_c = by_c["page256_scalar_int8"]
+        ax1.scatter(
+            [sc_c["gdn_total_mib_per_1k"]], [sc_c["kl_vs_dense_ref_mean"]],
+            facecolors="none", edgecolors=col_pg, marker=mk, s=34, linewidths=1.35, zorder=6,
+            label=f"{tag} Pg Scalar",
+        )
+        ng_c = by_c["page256_nogdn_prop"]
+        ax1.scatter(
+            [ng_c["gdn_total_mib_per_1k"]], [ng_c["kl_vs_dense_ref_mean"]],
+            color=col_pg, marker="x" if tag == "4B" else "+", s=40, linewidths=1.45, zorder=6,
+            label=f"{tag} Pg NoGDN",
+        )
 
+        # 4 passage-tail modes: Dense -> LR32 -> LR16 -> LR8 (all 11 compatible modes plotted!)
         hy_order = ["passage_hypic_dense_w8", "passage_hypic_lr32_w8", "passage_hypic_lr16_w8", "passage_hypic_lr8_w8"]
         hx = [by_c[c]["gdn_total_mib_per_1k"] for c in hy_order]
         hy = [by_c[c]["kl_vs_dense_ref_mean"] for c in hy_order]
-        ax1.plot(hx, hy, color=col_hyp, marker=mk, markersize=4.6, linewidth=1.5, linestyle="-" if tag == "4B" else "--", label=f"{tag} Tail (vs T-D)")
+        ax1.plot(hx, hy, color=col_hyp, marker=mk, markersize=4.4, linewidth=1.45, linestyle="-" if tag == "4B" else "--", label=f"{tag} Tail (vs T-D)")
 
     ax1.axvline(31.25, color="#c0392b", linestyle=":", linewidth=1.2)
     ax1.text(28.5, 0.275, "KV\n31.25", ha="right", fontsize=7.8, color="#c0392b", fontweight="bold")
 
     by9 = {r["config"]: r for r in exp1["models"]["Qwen3.5-9B-bf16"]["fixed_selection_compression"]}
     ax1.annotate("Tail LR8/16", xy=(by9["passage_hypic_lr16_w8"]["gdn_total_mib_per_1k"], by9["passage_hypic_lr16_w8"]["kl_vs_dense_ref_mean"]),
-                 xytext=(10.5, 0.135), fontsize=7.8, color="#145a32", fontweight="bold",
+                 xytext=(10.5, 0.145), fontsize=7.6, color="#145a32", fontweight="bold",
                  arrowprops={"arrowstyle": "->", "color": "#145a32", "lw": 0.9})
     ax1.annotate("Pg LR16", xy=(by9["page256_lowrank16_int8"]["gdn_total_mib_per_1k"], by9["page256_lowrank16_int8"]["kl_vs_dense_ref_mean"]),
-                 xytext=(92.0, 0.145), fontsize=7.8, color="#154360", fontweight="bold",
+                 xytext=(98.0, 0.145), fontsize=7.6, color="#154360", fontweight="bold",
                  arrowprops={"arrowstyle": "->", "color": "#154360", "lw": 0.9})
 
     ax1.set_xscale("log")
     ax1.set_xlabel("Active GDN payload (MiB/1k, log)")
     ax1.set_ylabel("Mean KL vs. own dense ref")
-    ax1.set_title("(a) Compression Sweep (11 Valid Modes)")
-    ax1.set_xlim(10.0, 480.0)
+    ax1.set_title("(a) Compression Sweep (All 11 Valid Modes)")
+    ax1.set_xlim(10.0, 520.0)
     ax1.set_ylim(-0.015, 0.39)
     ax1.grid(True, which="both", linestyle="--", alpha=0.22)
-    ax1.legend(loc="upper right", frameon=True, framealpha=0.95, fontsize=7.4, borderpad=0.22, labelspacing=0.18)
+    ax1.legend(loc="upper right", frameon=True, framealpha=0.95, fontsize=6.9, borderpad=0.2, labelspacing=0.16)
 
-    # Panel (b): Complete storage ledger on 9B showing U vs Conv vs P vs omitted first-passage S
+    # Panel (b): Complete storage ledger on 9B showing exact U vs Conv vs P vs arbitrary-order S
     e1g = geom["exp1_2wiki_n40"]
     sp9 = geom["exp2_splits"]["Qwen3.5"]
     hp9 = exp2["models"]["Qwen3.5-9B-bf16"]["datasets"]["hotpotqa"]["arms"]["HYPIC-LowRank16 (w=32)"]
     tw9 = exp2["models"]["Qwen3.5-9B-bf16"]["datasets"]["2wikimqa"]["arms"]["HYPIC-LowRank16 (w=32)"]
-    u_frac = 12.1875 / (12.1875 + 1.5)
+    # Exact U and Conv1d from passage counts (>32 tok for U_tail; all passages for exit_conv)
+    tw_u = sp9["2wikimqa"]["n_passages_gt_32"] * 12.1875 * 1000.0 / sp9["2wikimqa"]["total_doc_tokens"]
+    tw_c = sp9["2wikimqa"]["n_passages"] * 1.5 * 1000.0 / sp9["2wikimqa"]["total_doc_tokens"]
+    hp_u = sp9["hotpotqa"]["n_passages_gt_32"] * 12.1875 * 1000.0 / sp9["hotpotqa"]["total_doc_tokens"]
+    hp_c = sp9["hotpotqa"]["n_passages"] * 1.5 * 1000.0 / sp9["hotpotqa"]["total_doc_tokens"]
 
     bars = [
-        ("Pg-256\nLR16", e1g["page_u_int8_mib_per_1k"], e1g["page_conv_mib_per_1k"], by9["page256_lowrank16_int8"]["gdn_operator_mib_per_1k"], 0.0),
-        ("Tail 2W\nLR16", tw9["gdn_state_mib_per_1k"] * u_frac, tw9["gdn_state_mib_per_1k"] * (1 - u_frac), tw9["gdn_operator_mib_per_1k"], 0.0),
-        ("Tail 2W\n+Arb S", tw9["gdn_state_mib_per_1k"] * u_frac, tw9["gdn_state_mib_per_1k"] * (1 - u_frac), tw9["gdn_operator_mib_per_1k"], sp9["2wikimqa"]["arbitrary_all_s_mib_per_1k"]),
-        ("Tail Hot\nLR16", hp9["gdn_state_mib_per_1k"] * u_frac, hp9["gdn_state_mib_per_1k"] * (1 - u_frac), hp9["gdn_operator_mib_per_1k"], 0.0),
-        ("Tail Hot\n+Arb S", hp9["gdn_state_mib_per_1k"] * u_frac, hp9["gdn_state_mib_per_1k"] * (1 - u_frac), hp9["gdn_operator_mib_per_1k"], sp9["hotpotqa"]["arbitrary_all_s_mib_per_1k"]),
+        ("Exp1\nPg-LR16", e1g["page_u_int8_mib_per_1k"], e1g["page_conv_mib_per_1k"], by9["page256_lowrank16_int8"]["gdn_operator_mib_per_1k"], 0.0),
+        ("Exp2 2W\nActive", tw_u, tw_c, tw9["gdn_operator_mib_per_1k"], 0.0),
+        ("Exp2 2W\n+Arb S", tw_u, tw_c, tw9["gdn_operator_mib_per_1k"], sp9["2wikimqa"]["arbitrary_all_s_mib_per_1k"]),
+        ("Exp2 Hot\nActive", hp_u, hp_c, hp9["gdn_operator_mib_per_1k"], 0.0),
+        ("Exp2 Hot\n+Arb S", hp_u, hp_c, hp9["gdn_operator_mib_per_1k"], sp9["hotpotqa"]["arbitrary_all_s_mib_per_1k"]),
     ]
     xb = np.arange(len(bars))
     u_v = np.array([b[1] for b in bars])
@@ -193,17 +212,18 @@ def make_fig2(exp1: dict[str, Any], exp2: dict[str, Any], geom: dict[str, Any], 
     ax2.bar(xb, u_v, width=0.56, color="#2980b9", label="Additive U (int8)")
     ax2.bar(xb, c_v, bottom=u_v, width=0.56, color="#85c1e9", label="Conv1d (bf16)")
     ax2.bar(xb, p_v, bottom=u_v + c_v, width=0.56, color="#e67e22", label="Propagator P")
-    ax2.bar(xb, s_v, bottom=u_v + c_v + p_v, width=0.56, color="#c0392b", hatch="//", edgecolor="#78281f", linewidth=0.5, label="Arbitrary-order S")
-    ax2.axhline(31.25, color="#2c3e50", linestyle=":", linewidth=1.2, label="Attn KV (31.25)")
+    ax2.bar(xb, s_v, bottom=u_v + c_v + p_v, width=0.56, color="#c0392b", hatch="//", edgecolor="#78281f", linewidth=0.5, label="Arb.-order S (bf16)")
+    ax2.axhline(31.25, color="#2c3e50", linestyle=":", linewidth=1.2, label="Attn KV ref (31.25)")
     for i, tot in enumerate(u_v + c_v + p_v + s_v):
-        ax2.text(i, tot + 1.8, f"{tot:.1f}", ha="center", va="bottom", fontsize=7.9, fontweight="bold")
+        y_off = 0.9 if i == 4 else 1.8
+        ax2.text(i, tot + y_off, f"{tot:.1f}", ha="center", va="bottom", fontsize=7.6, fontweight="bold")
     ax2.set_xticks(xb)
-    ax2.set_xticklabels([b[0] for b in bars], fontsize=7.8)
+    ax2.set_xticklabels([b[0] for b in bars], fontsize=7.0)
     ax2.set_ylabel("GDN storage (MiB / 1k tok)")
     ax2.set_title("(b) 9B Storage Ledger (U vs. P vs. S)")
-    ax2.set_ylim(0, 88)
+    ax2.set_ylim(0, 102)
     ax2.grid(True, axis="y", linestyle="--", alpha=0.25)
-    ax2.legend(loc="upper right", frameon=True, framealpha=0.95, fontsize=7.3, borderpad=0.2, labelspacing=0.16)
+    ax2.legend(loc="upper right", ncol=2, frameon=True, framealpha=0.95, fontsize=6.8, borderpad=0.2, labelspacing=0.15, columnspacing=0.45, handletextpad=0.3)
 
     fig.tight_layout(w_pad=1.0)
     fig.savefig(out_pdf, bbox_inches="tight", metadata=BLANK_META)
@@ -294,20 +314,20 @@ def make_fig3(exp2: dict[str, Any], exp3: dict[str, Any] | None, res_dir: Path, 
             sub25_rec[m_lbl] = {a: 100.0 * float(np.mean(vs)) / max(f_full, 1e-6) for a, vs in by_arm.items()}
 
         # True Full-Prefill reference point at (1.0, 100.0)
-        ax_d.scatter([1.0], [100.0], color="#c0392b", marker="*", s=72, zorder=6, label="Full (1.0x)")
+        ax_d.scatter([1.0], [100.0], color="#c0392b", marker="*", s=60, zorder=6, label="Full (1.0x)")
 
         plot_specs = [
             ("Qwen3-4B-bf16", "Pure 3-4B", "#7f8c8d", "^", [
-                ("Prefix-Only (d0)", "P", (4, -10)),
+                ("Prefix-Only (d0)", "P", (5, -9)),
                 ("EPIC-style Seam (w=32)", "S32", (5, 3)),
                 ("QuerySelect-Page (15%)", "Q15", (-8, 6)),
-                ("QuerySelect-Page (25%)", "Q25", (-21, 3)),
+                ("QuerySelect-Page (25%)", "Q25", (-24, -4)),
             ]),
             ("Qwen3.5-4B-bf16", "Hyb 3.5-4B", "#2471a3", "o", [
                 ("Prefix-Only (d0)", "P", (-10, 5)),
                 ("LinearKV + Seam (w=32)", "EO", (5, 1)),
                 ("HYPIC-LowRank16 (w=32)", "LR", (5, -4)),
-                ("QuerySelect-GDN (15%)", "Q15", (-23, -6)),
+                ("QuerySelect-GDN (15%)", "Q15", (-23, -7)),
                 ("QuerySelect-GDN (25%)", "Q25", (5, 3)),
             ]),
             ("Qwen3.5-9B-bf16", "Hyb 3.5-9B", "#1e8449", "s", [
@@ -323,15 +343,15 @@ def make_fig3(exp2: dict[str, Any], exp3: dict[str, Any] | None, res_dir: Path, 
             rec_m = sub25_rec[m_lbl]
             # Prefix-Only as hollow marker; PIC arms as filled independent scatter points
             px0, py0 = tm["Prefix-Only (d0)"]["speedup_vs_full"], rec_m["Prefix-Only (d0)"]
-            ax_d.scatter([px0], [py0], facecolors="none", edgecolors=col, marker=mk, s=36, linewidths=1.3, zorder=5)
-            ax_d.annotate("P", (px0, py0), xytext=arm_pairs[0][2], textcoords="offset points", fontsize=7.6, color=col)
+            ax_d.scatter([px0], [py0], facecolors="none", edgecolors=col, marker=mk, s=19, linewidths=1.15, zorder=5)
+            ax_d.annotate("P", (px0, py0), xytext=arm_pairs[0][2], textcoords="offset points", fontsize=7.4, color=col)
             xs, ys = [], []
             for ak, tshort, off in arm_pairs[1:]:
                 xi, yi = tm[ak]["speedup_vs_full"], rec_m[ak]
                 xs.append(xi)
                 ys.append(yi)
-                ax_d.annotate(tshort, (xi, yi), xytext=off, textcoords="offset points", fontsize=7.6, color=col)
-            ax_d.scatter(xs, ys, color=col, marker=mk, s=34, zorder=4, label=mlbl_short)
+                ax_d.annotate(tshort, (xi, yi), xytext=off, textcoords="offset points", fontsize=7.4, color=col)
+            ax_d.scatter(xs, ys, color=col, marker=mk, s=19, zorder=4, label=mlbl_short)
 
         ax_d.axvline(1.0, color="#c0392b", linestyle="--", linewidth=0.9, alpha=0.8)
         ax_d.axhline(100.0, color="#2c3e50", linestyle=":", linewidth=0.85, alpha=0.75)

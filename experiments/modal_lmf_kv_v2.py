@@ -5,9 +5,9 @@ Runs all four stages cleanly on a dedicated 80 GB H100 in unquantized bfloat16 u
   - `--stage gate1`: Real-weights exactness verification (~2-3 min, ~$0.18) on Qwen3.5-4B & Qwen3-4B.
   - `--stage exp1`:  Gate #1 (N=10), 200-passage spectrum, fixed-selection compression/rank sweep (N=40),
                      and within-model causal splits (N=50 x 3 datasets) on Qwen3.5-4B & Qwen3.5-9B.
-  - `--stage exp2`:  Full LongBench v2 (HotpotQA, 2WikiMQA, MuSiQue, N=100 each) across
+  - `--stage exp2`:  Permuted LongBench v2 (HotpotQA, 2WikiMQA, MuSiQue, N=60/split) across
                      Qwen3-4B (pure-Transformer control), Qwen3.5-4B, and Qwen3.5-9B with per-query JSONL.
-  - `--stage exp3`:  Isolated dedicated-H100 TTFT + compile latency + break-even N* (N=30 x 3 repeats,
+  - `--stage exp3`:  Dedicated-H100 warm TTFT + compile latency + idealized break-even N* (N=25 x 3 repeats,
                      randomized arm order, median & p95) across all 3 models.
 """
 

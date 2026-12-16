@@ -1,14 +1,14 @@
 """PyTorch/CUDA bfloat16 modular KV + compressed affine GatedDeltaNet engine for Qwen3.5 & Qwen3.
 
-Faithfully implements LMF-KV on NVIDIA GPUs (e.g. Modal H100/A100 in unquantized bf16) using
-standard HuggingFace `transformers>=5.27` `Qwen3_5` and `Qwen3` models, supporting:
-  - Full-Prefill oracle & Prefix-Only (d0) baseline (`TorchPrefixBaselineEngine`)
-  - Exact affine GDN page & passage-tail operators via `torch_chunk_gated_delta_rule(initial_state=I, V=0)`
+Implements LMF-KV on NVIDIA GPUs (e.g. Modal H100/H200 in unquantized bf16) using standard
+HuggingFace `transformers>=5.27` `Qwen3_5` and `Qwen3` models, supporting:
+  - Single-call Full-Prefill & Prefix-Only (d0) baseline (`TorchPrefixBaselineEngine`)
+  - Exact within-layer affine GDN page & passage-tail operators via `torch_chunk_gated_delta_rule`
   - Int8 per-row state/factor quantization with 1e-4 scale floor & zero-row mask
-  - Exact separated GDN state vs. operator byte accounting
-  - Faithful HYPIC-Dense, HYPIC-LowRank (compressed single-state per-passage), LinearKV (w=0, w=8, w=32)
-  - CacheBlend-style (page/token, GDN/NoGDN), QuerySelect-GDN, QuerySelect-NoGDN
-  - Within-model causal splits (`causal_reset_gdn`, `causal_block_attn`) & `fixed_selected_pages`
+  - Separated GDN state vs. operator logical byte accounting
+  - Local HYPIC-Dense, HYPIC-LowRank16, and Exit-Overwrite (w=0, w=32) controls
+  - EntryProbe (page, GDN/NoGDN), QuerySelect-GDN, QuerySelect-NoGDN, and pure Wide-Seam controls
+  - Cache-substitution diagnostics (`causal_reset_gdn`, `causal_block_attn`) & `fixed_selected_pages`
 """
 
 from __future__ import annotations
@@ -153,6 +153,11 @@ def compress_gdn_affine(
     Uses seeded 2-step randomized subspace iteration with regularized Cholesky-QR orthonormalization
     (QR fallback) and an (r+8)x(r+8) Gram eigendecomposition.
     """
+    if mode not in ("lowrank_int8", "scalar_int8"):
+        raise ValueError(
+            f"compress_gdn_affine only supports compressed modes ('lowrank_int8', 'scalar_int8'), got {mode!r}; "
+            "dense operators are stored directly without calling compress_gdn_affine."
+        )
     n_lin, h_v, d_k, d_v = u_stack.shape
     u_q, u_scale = quantize_int8_per_row(u_stack)
     pf = p_stack.float()
@@ -701,7 +706,7 @@ class TorchLmfKvHybridEngine:
         g_span: torch.Tensor,
         beta_span: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Extract exact (P, U) for ALL L_lin layers simultaneously in ONE batched GPU launch (B = 2*L_lin)."""
+        """Extract exact within-layer (P, U) for all L_lin layers (sub-batched when B*H_v*L exceeds 1.5M)."""
         n_lin, seq_len, h_v, d_k = k_span.shape
         eye = torch.eye(d_k, device=self.device, dtype=torch.float32).view(1, 1, d_k, d_k).expand(n_lin, h_v, d_k, d_k).contiguous()
         zeros_s0 = torch.zeros_like(eye)
@@ -1092,9 +1097,14 @@ class TorchLmfKvHybridEngine:
         ff = 0
         selected_info: list[tuple[str, int, float]] = []
 
-        # Within-model causal attribution modes (exact on ALL passages)
+        if self.is_hybrid and mode == "boundary":
+            raise ValueError(
+                "mode='boundary' is supported for pure-Transformer controls only; hybrid models must "
+                "specify how the recurrent tail is updated (e.g. 'hypic_dense', 'hypic_lowrank', 'linearkv_seam')."
+            )
+        # Cache-substitution diagnostic modes (`causal_reset_gdn` = ResetGDN; `causal_block_attn` = IsolatedKV-Splice)
         if mode == "causal_reset_gdn":
-            # Full cross-passage attention, but reset GDN state to sys_cache at every passage boundary (d_i >= 1)
+            # Sequential cross-passage attention, resetting GDN/conv state to sys_cache before each relocated passage (d_i >= 1)
             for d_i, art in enumerate(arts):
                 if d_i >= 1 and self.is_hybrid:
                     for li in self.linear_indices:
@@ -1110,8 +1120,8 @@ class TorchLmfKvHybridEngine:
                 cur_pos += art.num_tokens
                 recomp += art.num_tokens
         elif mode == "causal_block_attn":
-            # Full unbroken GDN recurrence across all passages, but block cross-passage full-attention KV by pasting independent per-doc KV!
-            # First run full sequential forward to obtain exact unbroken GDN states
+            # IsolatedKV-Splice diagnostic: run unrestricted document segment for final GDN/conv state,
+            # then replace all documents' full-attention KV (including d0) with independently compiled RoPE-shifted KV.
             seq_cache = clone_dynamic_cache(self._sys_cache, self.text_config)
             all_doc_toks: list[int] = []
             for art in arts:

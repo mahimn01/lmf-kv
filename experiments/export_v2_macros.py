@@ -1,7 +1,7 @@
-"""Export 100% verified LaTeX macros for LMF-KV v2 (unquantized bfloat16 H100) from primary JSON logs.
+"""Export verified LaTeX macros for LMF-KV v2 (unquantized bfloat16 H100/H200) from primary JSON/JSONL logs.
 
-Zero hand-typed numbers in paper/main.tex: every accuracy, CI, KL, JSD, MiB/1k, Holm p-value,
-causal drop, spectrum fraction, TTFT median/p95, speedup, and break-even N* comes from JSON.
+Computes table entries, paired bootstrap CIs, Monte Carlo and exact sign-flip Holm p-values,
+and reconstructed storage-ledger / refresh-work macros directly from archived logs and geometry manifest.
 """
 
 from __future__ import annotations
@@ -142,8 +142,9 @@ def build_macros(res_dir: Path) -> list[tuple[str, str]]:
             add(f"spec{mt}{st}TraceRedPct", f"{sv['trace_shift_energy_reduction_mean'] * 100.0:.1f}")
             for r_str, r_tag in (("4", "Four"), ("8", "Eight"), ("16", "Sixteen"), ("32", "ThirtyTwo")):
                 add(f"spec{mt}{st}Svd{r_tag}Pct", f"{sv['delta_svd_energy_captured_by_rank'][r_str] * 100.0:.1f}")
+            add(f"spec{mt}{st}SvdSixteenPctExact", f"{sv['delta_svd_energy_captured_by_rank']['16'] * 100.0:.2f}")
 
-        # Compression (12 configs)
+        # Compression (11 source-compatible configs; passage_linearkv_w8 quarantined/withdrawn due to source-to-log mismatch)
         comp_tags = {
             "page256_dense_bf16": "PgDense",
             "page256_lowrank4_int8": "PgLrFour",
@@ -156,7 +157,6 @@ def build_macros(res_dir: Path) -> list[tuple[str, str]]:
             "passage_hypic_lr8_w8": "HypLrEight",
             "passage_hypic_lr16_w8": "HypLrSixteen",
             "passage_hypic_lr32_w8": "HypLrThirtyTwo",
-            "passage_linearkv_w8": "LinKv",
         }
         by_cfg = {r["config"]: r for r in mv["fixed_selection_compression"]}
         for cfg_name, ct in comp_tags.items():
@@ -374,21 +374,58 @@ def build_macros(res_dir: Path) -> list[tuple[str, str]]:
                     add(f"qa{mt}{rtag}RelocMaxPct", f"{float(np.max(rel_pcts)):.1f}")
                     add(f"qa{mt}{rtag}RelocExceedCnt", str(exceed_cnt))
 
-                # Complete storage ledger for hybrids (reported + fixed-order first S + arbitrary-order all-passage S + token-weighted MiB/1k)
+                # Exact mean-fraction vs. aggregate live-token ratios for hybrids (Q15/Q25 vs Seam-32)
+                if "Qwen3.5" in m_lbl:
+                    seam_toks = sum(
+                        by_q[(ds_k, qi)]["HYPIC-LowRank16 (w=32)"]["recomp_frac"] * sp_g[ds_k]["per_q_doc_tokens"][qi]
+                        for ds_k, qi in qs
+                    )
+                    seam_mean_f = float(np.mean([by_q[q]["HYPIC-LowRank16 (w=32)"]["recomp_frac"] for q in qs]))
+                    add(f"qa{mt}SeamTotLiveK", f"{seam_toks / 1000.0:.1f}")
+                    for aname, rtag in (("QuerySelect-GDN (15%)", "QsFifteen"), ("QuerySelect-GDN (25%)", "QsTwentyFive")):
+                        q_toks = sum(
+                            by_q[(ds_k, qi)][aname]["recomp_frac"] * sp_g[ds_k]["per_q_doc_tokens"][qi]
+                            for ds_k, qi in qs
+                        )
+                        q_mean_f = float(np.mean([by_q[q][aname]["recomp_frac"] for q in qs]))
+                        add(f"qa{mt}{rtag}TotLiveK", f"{q_toks / 1000.0:.1f}")
+                        add(f"qa{mt}{rtag}MeanFracVsSeamX", f"{q_mean_f / max(seam_mean_f, 1e-9):.2f}")
+                        add(f"qa{mt}{rtag}TotTokVsSeamX", f"{q_toks / max(seam_toks, 1e-9):.2f}")
+
+                # Complete storage ledger for hybrids (reported + fixed-order first S + arbitrary-order all-passage S + like-for-like token-weighted totals)
                 if "Qwen3.5" in m_lbl:
                     tot_toks_all = sum(sp_g[d]["total_doc_tokens"] for d in ("hotpotqa", "2wikimqa", "musique"))
+                    tot_pass_all = sum(sp_g[d]["n_passages"] for d in ("hotpotqa", "2wikimqa", "musique"))
                     lr_weighted_num = 0.0
+                    dense_weighted_num = 0.0
                     for ds_k, dt in ds_tags.items():
                         ds_toks = sp_g[ds_k]["total_doc_tokens"]
                         lr_rep = mv["datasets"][ds_k]["arms"]["HYPIC-LowRank16 (w=32)"]["gdn_total_mib_per_1k"]
+                        dn_rep = mv["datasets"][ds_k]["arms"]["HYPIC-Dense (w=32)"]["gdn_total_mib_per_1k"]
                         lr_weighted_num += lr_rep * ds_toks
+                        dense_weighted_num += dn_rep * ds_toks
                         fx_s = sp_g[ds_k]["fixed_first_s_mib_per_1k"]
                         ar_s = sp_g[ds_k]["arbitrary_all_s_mib_per_1k"]
                         add(f"stor{mt}{dt}FixedS", f"{fx_s:.2f}")
                         add(f"stor{mt}{dt}ArbS", f"{ar_s:.2f}")
                         add(f"stor{mt}{dt}HypLrFixedTot", f"{lr_rep + fx_s:.2f}")
                         add(f"stor{mt}{dt}HypLrArbTot", f"{lr_rep + ar_s:.2f}")
-                    add(f"stor{mt}PoolHypLrTokWgt", f"{lr_weighted_num / max(1, tot_toks_all):.2f}")
+                        add(f"stor{mt}{dt}HypDenseArbTot", f"{dn_rep + ar_s:.2f}")
+                    lr_tw = lr_weighted_num / max(1, tot_toks_all)
+                    dn_tw = dense_weighted_num / max(1, tot_toks_all)
+                    all_s_tw = tot_pass_all * 24.0 * 1000.0 / max(1, tot_toks_all)
+                    lr_full_tw = lr_tw + all_s_tw + 31.25
+                    dn_full_tw = dn_tw + all_s_tw + 31.25
+                    add(f"stor{mt}PoolHypLrTokWgt", f"{lr_tw:.2f}")
+                    add(f"stor{mt}PoolHypDenseTokWgt", f"{dn_tw:.2f}")
+                    add(f"stor{mt}PoolAllSTokWgt", f"{all_s_tw:.2f}")
+                    add(f"stor{mt}PoolHypLrArbGdn", f"{lr_tw + all_s_tw:.2f}")
+                    add(f"stor{mt}PoolHypDenseArbGdn", f"{dn_tw + all_s_tw:.2f}")
+                    add(f"stor{mt}PoolHypLrFullTot", f"{lr_full_tw:.2f}")
+                    add(f"stor{mt}PoolHypDenseFullTot", f"{dn_full_tw:.2f}")
+                    add(f"stor{mt}PoolActiveCompX", f"{dn_tw / max(lr_tw, 1e-9):.2f}")
+                    add(f"stor{mt}PoolFullCompX", f"{dn_full_tw / max(lr_full_tw, 1e-9):.2f}")
+                    add(f"stor{mt}PoolFullSavePct", f"{100.0 * (dn_full_tw - lr_full_tw) / max(dn_full_tw, 1e-9):.1f}")
 
                 # 2Wiki share of Q25 residual gap vs Full-Prefill
                 if "Qwen3.5" in m_lbl:
@@ -466,7 +503,7 @@ def build_macros(res_dir: Path) -> list[tuple[str, str]]:
                 add(f"qa{mt}Pool{ptag}PRawKl", _tex_p(p_raw_kl[ptag]))
                 add(f"qa{mt}Pool{ptag}PHolmKl", _tex_p(p_holm_kl[ptag]))
 
-            # Exploratory unadjusted contrasts requested in review (Q25 vs Zero-Refresh, Q25 vs Q15)
+            # Additional exploratory unadjusted contrasts (Q25 vs Zero-Refresh, Q25 vs Q15)
             if "Qwen3.5" in m_lbl:
                 for ptag, arm_a, arm_b in (
                     ("QsTwentyFiveVsZero", "QuerySelect-GDN (25%)", "Zero-Refresh (lr16)"),
@@ -478,6 +515,12 @@ def build_macros(res_dir: Path) -> list[tuple[str, str]]:
                     add(f"qa{mt}Pool{ptag}DiffFOne", _fmt_signed(df1, 2))
                     add(f"qa{mt}Pool{ptag}CiLo", _fmt_signed(lo, 1))
                     add(f"qa{mt}Pool{ptag}CiHi", _fmt_signed(hi, 1))
+                # Reconstructed N=25 HotpotQA subset (q_idx 1..25) F1 drops vs Full-Prefill for Exp3 discussion
+                f25_full = float(np.mean([by_q[("hotpotqa", qi)]["Full-Prefill"]["f1"] * 100.0 for qi in range(1, 26)]))
+                f25_exit = float(np.mean([by_q[("hotpotqa", qi)]["LinearKV + Seam (w=32)"]["f1"] * 100.0 for qi in range(1, 26)]))
+                f25_lr = float(np.mean([by_q[("hotpotqa", qi)]["HYPIC-LowRank16 (w=32)"]["f1"] * 100.0 for qi in range(1, 26)]))
+                add(f"qa{mt}SubTwentyFiveExitDrop", f"{f25_full - f25_exit:.1f}")
+                add(f"qa{mt}SubTwentyFiveLrDrop", f"{f25_full - f25_lr:.1f}")
 
     # Exp1 storage decomposition (U vs Conv1d) and non-question suffix share from geometry manifest
     man_path = res_dir / "exp2_geometry_manifest.json"
@@ -490,6 +533,8 @@ def build_macros(res_dir: Path) -> list[tuple[str, str]]:
         add("compTailConv", f"{e1g['tail_conv_mib_per_1k']:.2f}")
         add("compExitFpThirtyTwo", f"{e1g['exit_s_fp32_plus_conv_mib_per_1k']:.2f}")
         add("compExitBfSixteen", f"{e1g['exit_s_bf16_plus_conv_mib_per_1k']:.2f}")
+        add("compExpOneFixedSFpThirtyTwo", f"{e1g['fixed_first_s_fp32_mib_per_1k']:.2f}")
+        add("compExpOneArbSFpThirtyTwo", f"{e1g['arbitrary_all_s_fp32_mib_per_1k']:.2f}")
         add("compGammaBytes", str(e1g["gamma_floor_bytes_per_span"]))
         by9_pg_tot = {r["config"]: r for r in exp1["models"]["Qwen3.5-9B-bf16"]["fixed_selection_compression"]}["page256_lowrank16_int8"]["gdn_total_mib_per_1k"]
         add("compNineBPgUPct", f"{100.0 * e1g['page_u_int8_mib_per_1k'] / by9_pg_tot:.1f}")

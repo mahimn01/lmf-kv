@@ -12,7 +12,9 @@
     "tail_conv_mib_per_1k": 2.0126,
     "exit_s_fp32_plus_conv_mib_per_1k": 66.4153,
     "exit_s_bf16_plus_conv_mib_per_1k": 34.214,
-    "gamma_floor_bytes_per_span": 1536
+    "gamma_floor_bytes_per_span": 1536,
+    "fixed_first_s_fp32_mib_per_1k": 6.4889,
+    "arbitrary_all_s_fp32_mib_per_1k": 64.4027
   },
   "exp2_splits": {
     "Qwen3-4B": {
@@ -23,8 +25,8 @@
         "total_doc_tokens": 800729,
         "total_reloc_tokens": 716515,
         "mean_doc_tokens": 13345.48,
-        "fixed_first_s_mib_per_1k": 1.7984,
-        "arbitrary_all_s_mib_per_1k": 15.0163,
+        "fixed_first_s_mib_per_1k": null,
+        "arbitrary_all_s_mib_per_1k": null,
         "per_q_doc_tokens": [
           14056,
           13888,
@@ -157,8 +159,8 @@
         "total_doc_tokens": 430886,
         "total_reloc_tokens": 384314,
         "mean_doc_tokens": 7181.43,
-        "fixed_first_s_mib_per_1k": 3.342,
-        "arbitrary_all_s_mib_per_1k": 33.2524,
+        "fixed_first_s_mib_per_1k": null,
+        "arbitrary_all_s_mib_per_1k": null,
         "per_q_doc_tokens": [
           6064,
           15882,
@@ -291,8 +293,8 @@
         "total_doc_tokens": 967735,
         "total_reloc_tokens": 884636,
         "mean_doc_tokens": 16128.92,
-        "fixed_first_s_mib_per_1k": 1.488,
-        "arbitrary_all_s_mib_per_1k": 16.2937,
+        "fixed_first_s_mib_per_1k": null,
+        "arbitrary_all_s_mib_per_1k": null,
         "per_q_doc_tokens": [
           17516,
           16606,
@@ -552,7 +554,8 @@
           14833,
           16102,
           14614
-        ]
+        ],
+        "n_passages_gt_32": 501
       },
       "2wikimqa": {
         "n_queries": 60,
@@ -686,7 +689,8 @@
           11803,
           991,
           5967
-        ]
+        ],
+        "n_passages_gt_32": 595
       },
       "musique": {
         "n_queries": 60,
@@ -820,7 +824,8 @@
           12359,
           13691,
           16198
-        ]
+        ],
+        "n_passages_gt_32": 657
       }
     }
   },

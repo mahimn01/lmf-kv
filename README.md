@@ -13,27 +13,27 @@
    - Replacing relocated KV with independently compiled RoPE-shifted KV while clamping final GDN state to the unrestricted run (`IsolatedKV-Splice`) drops F1 by **`-15.24` to `-24.13`** (`4B`) and **`-14.26` to `-30.43`** (`9B`).
    - `IsolatedKV-Splice` is a question-time cache substitution diagnostic, *not* a true block-masked encoding intervention.
 
-2. **768-Head Operator Spectrum, 11-Mode Compression Sweep, and Complete Storage Ledger (`Exp1`, `200` `2Wiki` passages, `N = 40` fixed-selection):**
-   - **`50.1%–51.3%`** of 768 GDN heads on 256-token pages (**`54.6%–56.4%`** on passage tails) fall below `||P_h||_F / sqrt(128) < 0.01`. Below-threshold heads skip low-rank residual factors while retaining and applying their `fp16` scalar $\gamma_h$ (`1,536 B/span`).
-   - Ideal `float32` trace shift removes **`95.0%–95.1%`** (page) / **`91.7%–91.8%`** (tail) of active energy on the first `50` passages; ideal rank-16 SVD captures **`86.3%–86.5%`** (page) / **`79.4%–79.9%`** (tail) of residual energy.
-   - Rank-16 `int8` randomized subspace factorization (`LowRank16-int8`) compresses propagator payloads **`14.2x–14.5x`** on pages and **`15.9x–16.5x`** on passage tails across all `11` source-compatible modes (note: `Tail LR8` beats `Tail LR16` on mean `KL_ref`; one incompatible `Exp1` `passage_linearkv_w8` row is explicitly withdrawn in Paper Appendix C).
-   - **Hard storage bottlenecks:** On 256-token pages (`9B` `Page-LR16`, `70.49 MiB/1k`), `int8` additive state $U$ (`55.85 MiB/1k`, **`79.2%`**) plus `Conv1d` (`6.87 MiB/1k`, **`9.8%`**) absorb **`89.0%`** of active GDN payload. Accounting for the `24 MiB` `bfloat16` first-passage exit state $S$ omitted from active-payload counters adds `+1.48–3.33 MiB/1k` (fixed first passage) or **`+14.97–33.16 MiB/1k`** (arbitrary-order PIC), raising `9B` `HYPIC-LR16` to **`24.36–54.17 MiB/1k`** alongside `31.25 MiB/1k` full-attention KV.
-   - **Pre-declared Gate #1:** Failed its pre-declared `0.001` `Layer-0` relative-$L_2$ threshold on all `10/10` (`4B`, max `0.0048`) and `10/10` (`9B`, max `0.0034`) hybrid cases and `4B` exact-string checks (`7/10`, `9/10`), while passing all KL `< 0.01` checks. Treated as an exploratory `bfloat16` check alongside CPU `float64` unit tests (`< 10^{-11}`).
+2. **768-Head Operator Spectrum, 11-Mode Compression Sweep, and Like-for-Like Storage Ledger (`Exp1`, `200` original `2Wiki` passages $\ge 64$ tokens, `N = 40` fixed-selection):**
+   - **`50.1%–51.3%`** of 768 GDN head--span observations on 256-token pages (**`54.6%–56.4%`** on passage tails with the first 8 tokens excluded; `198` tails remain $\ge 64$ tokens) fall below `||P_h||_F / sqrt(128) < 0.01`. Below-threshold observations skip low-rank residual factors on that span while retaining and applying their `fp16` scalar $\gamma_h$ (`1,536 B/span`).
+   - Ideal `float32` trace shift removes **`95.0%–95.1%`** (page) / **`91.7%–91.8%`** (tail) of active energy on the first `50` passages (`49` tails $\ge 64$ tok); ideal rank-16 SVD captures **`86.3%–86.5%`** (page) / **`79.4%–79.85%`** (tail) of residual energy.
+   - Rank-16 `int8` randomized subspace factorization (`LowRank16-int8`, rounding $\gamma_h$ to `fp16` before subtraction) compresses propagator payloads **`14.2x–14.5x`** on pages and **`15.9x–16.5x`** on passage tails across the four dense-vs.-LR16 operator ratios (from rounded table payloads; all `11` source-compatible fixed-selection modes reported; note `Tail LR8` beats `Tail LR16` on mean `KL_ref`, and one incompatible `Exp1` `passage_linearkv_w8` row is explicitly withdrawn in Paper Appendix C).
+   - **Hard storage bottlenecks (like-for-like logical bytes):** On `9B` `Exp1` 256-token `Page-LR16` (`70.49 MiB/1k`), `int8` additive state $U$ (`55.85 MiB/1k`, **`79.2%`**) plus `Conv1d` (`6.87 MiB/1k`, **`9.8%`**) absorb **`89.0%`** of active GDN payload (`Exp1`'s own `fp32` exit states would add `+6.49` fixed / `+64.40 MiB/1k` arbitrary-order). Across `2,205,800` `Exp2` `9B` passage-cache tokens, active GDN shrinks **`3.27x`** (`HYPIC-Dense` `39.34` $\to$ `HYPIC-LR16` `12.03 MiB/1k`), but charging both arms identically for precomputed arbitrary-order `bfloat16` document exits (`+19.10 MiB/1k` token-weighted; `+14.97–33.16` per split) and full-attention KV (`31.25 MiB/1k`) lowers total logical cache reduction to **`1.44x`** (`89.68` $\to$ `62.38 MiB/1k`, **`-30.4%`**; per-split `LR16` GDN `24.36–54.17 MiB/1k`). Note that `Exit-Overwrite` controls already include every passage's `24 MiB` `bf16` exit state $S$ + `Conv1d` (`22.80` macro mean; `35.23` on `2Wiki` already includes `33.16` of $S$).
+   - **Internal-plan Gate #1:** Failed its internal-plan `0.001` `Layer-0` relative-$L_2$ target on all `10/10` (`4B`, max `0.0048`) and `10/10` (`9B`, max `0.0034`) hybrid cases and `4B` exact-string checks (`7/10`, `9/10`), while passing all KL `< 0.01` checks. Treated as an exploratory `bfloat16` check alongside CPU production-path and `float64` algebra tests (`< 10^{-11}`).
 
 3. **End-to-End Permuted `LongBench` QA (`Exp2`, `N = 60 x 3` = `180`/model, custom extractive prompt, greedy decoding, `max_new_tokens=24`):**
    - **Pure-Transformer `Qwen3-4B`:** `Wide Seam (15%)` leads approximate arms (`35.15%` pooled F1), raising `Agree-F1` (`+19.7`, Holm $p < 10^{-3}$) and cutting KL (`-1.687`, Holm $p = 0.006$) vs. `QuerySelect-Page (15%)`, while the pooled F1 contrast (`+4.45`, Holm $p = 0.348$) is unresolved.
    - **Hybrid `Qwen3.5-4B`:** Passage transport (`HYPIC-Dense` `43.02%`, `HYPIC-LowRank16` `42.06%`) beats our local seam-then-overwrite control (`Exit-Overwrite+Seam`, distinct from published `LinearKV` Algorithm 1) by **`+9.44`** and **`+8.49` F1** (MC Holm $p = 0.001, 0.004$; exact sign-flip Holm $p < 10^{-3}, 0.005$).
-   - **Hybrid `Qwen3.5-9B`:** `QuerySelect-GDN` (refreshing `16.53%`/`27.94%` of relocated tokens on average; suffix is `67.9%` non-question framing) beats `Exit-Overwrite+Seam` at `15%` (`+9.17`, MC Holm $p = 0.042$; exact $0.036$) and `25%` (`+10.59`, Holm $p = 0.011$) and beats `HYPIC-LR16` at `25%` (`+10.19`, Holm $p = 0.014$; at `15%`, MC Holm $p = 0.062$ vs. exact $0.046$). Crucially, **neither `Q15` nor `Q25` significantly beats `HYPIC-Dense`** (MC Holm $p = 0.590, 0.332$; exact $0.570, 0.326$), `Q15` vs. `EntryProbe-GDN` is significant on `Agree-F1` (Holm $p = 0.002$) but not F1 (Holm $p = 0.108$), and **`2WikiMultihopQA` accounts for `58.7%` (`9B`) / `59.5%` (`4B`)** of `Q25`'s remaining pooled gap to `Full-Prefill`.
+   - **Hybrid `Qwen3.5-9B`:** `QuerySelect-GDN` (mean `16.53%`/`27.94%` of relocated tokens, exceeding `15%`/`25%` of relocated tokens on at least `139/180` [`139–141`] and `157/180` [`157–158`] cases; `Q25` uses **`7.31x`** the mean per-question refresh fraction and **`~10.75x`** [`541.5k` vs. `50.4k`] the aggregate sum of live document tokens of `w=32` seams; suffix is `67.9%` non-question framing) beats `Exit-Overwrite+Seam` at `15%` (`+9.17`, MC Holm $p = 0.042$; exact $0.036$) and `25%` (`+10.59`, Holm $p = 0.011$) and beats `HYPIC-LR16` at `25%` (`+10.19`, Holm $p = 0.014$; at `15%`, MC Holm $p = 0.062$ vs. exact $0.046$). Crucially, **neither `Q15` nor `Q25` significantly beats `HYPIC-Dense`** (MC Holm $p = 0.590, 0.332$; exact $0.570, 0.326$), `Q15` vs. `EntryProbe-GDN` is significant on `Agree-F1` (Holm $p = 0.002$) but not F1 (Holm $p = 0.108$), and **`2WikiMultihopQA` accounts for `58.7%` (`9B`) / `59.5%` (`4B`)** of `Q25`'s remaining pooled gap to `Full-Prefill`.
 
 4. **Observed Eager H100 Runtime Behavior (`Exp3`, `N = 25` `HotpotQA` x `3` randomized repeats, `15.1k` median tokens):**
-   - Under eager HuggingFace `transformers` (`DynamicCache` + reference PyTorch GDN), even exact `Prefix-Only (d0)` runs slower than fused `Full-Prefill` (`0.52x`, `0.70x`, `0.78x`).
-   - On `9B`, `Exit-Overwrite+Seam` (`1.05x`, idealized $N^* \ge 34$) and `HYPIC-LR16` (`1.03x`, $N^* \ge 103$) both **regress p95 latency** (`538.1 -> 546.1 / 556.5 ms`) at `-16.2` to `-17.6` F1 loss on `N=60` `HotpotQA`; `QuerySelect-GDN` runs at `0.32x–0.71x` eager. No approximate arm achieves a matched-quality latency win; architectural causes are framed as unverified hypotheses without CUDA kernel traces.
+   - Under eager HuggingFace `transformers` (`DynamicCache` + reference PyTorch GDN), even exact `Prefix-Only (d0)` runs slower than single-call `Full-Prefill` (`0.52x`, `0.70x`, `0.78x`).
+   - On `9B`, `Exit-Overwrite+Seam` (`1.05x`, idealized $N^* \ge 34$) and `HYPIC-LR16` (`1.03x`, $N^* \ge 103$) both **regress p95 latency** (`538.1 -> 546.1 / 556.5 ms`) while losing `-16.7` / `-13.8` F1 on reconstructed `q_idx in [1, 25]` (`-16.2` / `-17.6` on full `N=60` `HotpotQA`); `QuerySelect-GDN` runs at `0.32x–0.71x` eager. We observed no matched-quality latency win among timed arms; architectural causes are framed as unverified hypotheses without CUDA kernel traces.
 
 ---
 
 ## 2. Pooled `LongBench` Summary (`N = 180` / Model, Unquantized `bfloat16`)
 
-`Pool F1`, `Agree-F1` (token-overlap F1 vs. `Full-Prefill`, not exact match), and `Mean KL` are exact row-level pooled means (`N = 180`). `GDN*` is the equal-weight macro-average of active logical GDN payload across splits (omitting first-passage exit state $S$; see Paper Table 3 for fixed-$d_0$ and arbitrary-order totals; token-weighted `9B` `HYPIC-LR16` is `12.03 MiB/1k` vs. `13.54` macro-average).
+`Pool F1`, `Agree-F1` (token-overlap F1 vs. `Full-Prefill`, not exact match), and `Mean KL` are pooled directly from four-decimal JSONL rows (`N = 180`; full-precision rescoring leaves all 32 displayed pooled F1 and `Agree-F1` means unchanged). `GDN*` is the equal-weight macro-average of active logical GDN payload across splits: for `HYPIC` and page arms it omits first-passage exit state $S$ (see Paper Table 3 for fixed-$d_0$ and arbitrary-order like-for-like totals; token-weighted `9B` `HYPIC-LR16` is `12.03` vs. `13.54` macro-average, `HYPIC-Dense` is `39.34` vs. `44.18`), whereas `Exit-Overwrite` controls already include every passage's `24 MiB` `bf16` exit state $S$ + `Conv1d` (`22.80` macro mean).
 
 | Model | Method | Hotpot F1 | 2Wiki F1 | MuSiQue F1 | Pool F1 | Agree-F1 | Mean KL | GDN* (MiB/1k) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -67,11 +67,11 @@ lmf-kv/
 │   ├── page_pool.py      # Reference-counted 256-token copy-on-write KV page pool
 │   └── acl.py            # Capability-scoped document & page-selection authorization (not evaluated for side channels)
 ├── tests/
-│   ├── test_torch_engine.py  # 5 CPU PyTorch tests: left-action identity, fp16 gamma floor, int8, low-rank, dtypes/RoPE
+│   ├── test_torch_engine.py  # 7 CPU PyTorch tests: production extraction, mixed thresholds, int8, low-rank, partial RoPE, storage, tiny-model paths
 │   └── test_invariants.py    # 7 archival MLX unit tests (RoPE, GDN associativity, compression, ACL)
 ├── experiments/
 │   ├── modal_lmf_kv_v2.py        # Authenticated Modal H100/H200 bf16 runner (--stage gate1|exp1|exp2|exp3)
-│   ├── export_v2_macros.py       # Offline LaTeX macro generator (2,654 verified macros + exact sign-flip sensitivity)
+│   ├── export_v2_macros.py       # Offline LaTeX macro generator (2,682 verified macros + exact sign-flip sensitivity)
 │   ├── make_v2_figures.py        # Offline TrueType-only vector figure generator (blank PDF metadata)
 │   ├── PREREG_V2_HYBRID_PIC.md   # Internal v2 analysis plan (explicit deviations documented in Paper Appendix C)
 │   └── results/                  # 11 active bf16 v2 JSON/JSONL/manifest files + 5 archival v1 MLX logs
@@ -95,9 +95,9 @@ PYTHONPATH=src pytest -v tests/test_torch_engine.py
 ```
 
 ### C. Legacy Apple Silicon MLX Unit Tests (`tests/test_invariants.py`)
-Requires `mlx` and `mlx-lm` on Apple Silicon:
+Requires `mlx` and `mlx-lm` on Apple Silicon (with package installed or `PYTHONPATH=src`):
 ```bash
-.venv/bin/pytest -v tests/test_invariants.py
+PYTHONPATH=src .venv/bin/pytest -v tests/test_invariants.py
 ```
 
 ### D. Authenticated Remote GPU Generation (Modal H100/H200, `bfloat16`)

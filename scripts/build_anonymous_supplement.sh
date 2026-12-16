@@ -110,7 +110,7 @@ prereg = pkg / "experiments" / "PREREG_V2_HYBRID_PIC.md"
 if prereg.exists():
     txt = prereg.read_text(encoding="utf-8")
     txt = (
-        "<!-- Anonymous supplement copy: internal review-round tags redacted; all technical specifications unchanged. -->\n"
+        "<!-- Anonymized supplement copy: internal tracking tags removed; technical specifications unchanged. -->\n"
         + txt
     )
     txt = txt.replace(" (fixing M3, M4)", "")
@@ -119,6 +119,13 @@ if prereg.exists():
     txt = txt.replace(" — fixing F3's `N=50` subset mismatch!", "")
     txt = txt.replace(" (fixing M5)", "")
     prereg.write_text(txt, encoding="utf-8")
+
+# Scrub archival short git hash in staged copy of PREREG_AMENDMENT_1.md
+amend = pkg / "experiments" / "PREREG_AMENDMENT_1.md"
+if amend.exists():
+    txt = amend.read_text(encoding="utf-8")
+    txt = txt.replace(" (`commit f230aaf`)", " (archival v1 snapshot)")
+    amend.write_text(txt, encoding="utf-8")
 
 # Scrub any remaining identity markers or personal workspace paths
 for p in pkg.rglob("*"):
@@ -141,7 +148,7 @@ import json, pathlib, re, sys
 
 pkg = pathlib.Path(sys.argv[1])
 strict_pat = re.compile(rb"mahimn|patel|utoronto|university of toronto|/users/|anonymous\.example", re.I)
-review_pat = re.compile(rb"fixing [MF]\d|fixes [MF]\d", re.I)
+review_pat = re.compile(rb"fixing [MF]\d|fixes [MF]\d|requested in review|review-round", re.I)
 ALLOWED_MUSIQUE_ID = "e956e4868d588132bd2de1926dc446d0975c2d7a45090cad"
 
 hits = []
@@ -161,7 +168,7 @@ for p in sorted(pkg.rglob("*")):
         # Strip ONLY the verified LongBench MuSiQue q_idx=32 benchmark answer field before strict scan
         for m in obj.get("models", {}).values():
             rows = m.get("causal_splits", {}).get("musique", {}).get("rows", [])
-            if len(rows) > 32:
+            if len(rows) > 32 and rows[32].get("q_idx", 32) == 32:
                 for arm_v in rows[32].get("arms", {}).values():
                     if arm_v.get("ans") == "University of Toronto":
                         arm_v["ans"] = "<LONGBENCH_MUSIQUE_Q32_ANSWER>"
