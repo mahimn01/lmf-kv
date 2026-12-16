@@ -8,9 +8,10 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="${ROOT}/dist"
 STAGE="$(mktemp -d)"
 ARCHIVE="${DIST_DIR}/lmf-kv-anonymous-supplement.zip"
-trap 'rm -rf "${STAGE}"' EXIT
+trap 'rm -rf "${STAGE}" "${ARCHIVE}.tmp"' EXIT
 
 mkdir -p "${DIST_DIR}"
+rm -f "${ARCHIVE}" "${ARCHIVE}.tmp"
 PKG="${STAGE}/lmf-kv-anonymous"
 mkdir -p "${PKG}"
 
@@ -141,15 +142,25 @@ for p in pkg.rglob("*"):
         p.write_text(txt, encoding="utf-8")
 PY
 
-# Full binary + text anonymity scan (including PDF streams) with exact field-level allow-list
-# ONLY for the verified LongBench MuSiQue q_idx=32 gold/prediction string ("University of Toronto").
+# Fail-closed LaTeX compile gate on the staged anonymous paper (BEFORE final strict anonymity scan)
+TECTONIC="${TECTONIC:-$(command -v tectonic || echo "${ROOT}/.venv/bin/tectonic")}"
+if [[ ! -x "${TECTONIC}" ]]; then
+  echo "ERROR: tectonic binary not found; cannot verify staged anonymous PDF compilation (fail-closed)." >&2
+  exit 1
+fi
+(cd "${PKG}/paper" && "${TECTONIC}" -X compile --only-cached main_anonymous.tex)
+echo "Staged LaTeX compile gate PASSED (exit 0)."
+
+# Full binary + text + decoded-PDF-stream anonymity scan AFTER staged compilation,
+# with strict explicit q_idx=32 + ID allow-list ONLY for the verified LongBench MuSiQue q_idx=32 gold/prediction string.
 python3 - "${PKG}" <<'PY'
-import json, pathlib, re, sys
+import json, pathlib, re, sys, zlib
 
 pkg = pathlib.Path(sys.argv[1])
 strict_pat = re.compile(rb"mahimn|patel|utoronto|university of toronto|/users/|anonymous\.example", re.I)
 review_pat = re.compile(rb"fixing [MF]\d|fixes [MF]\d|requested in review|review-round", re.I)
 ALLOWED_MUSIQUE_ID = "e956e4868d588132bd2de1926dc446d0975c2d7a45090cad"
+STREAM_RE = re.compile(rb"stream\r?\n(.*?)\r?\nendstream", re.S)
 
 hits = []
 review_hits = []
@@ -165,10 +176,14 @@ for p in sorted(pkg.rglob("*")):
 
     if rel == "experiments/results/exp1_v2_h100_bf16.json":
         obj = json.loads(raw.decode("utf-8"))
-        # Strip ONLY the verified LongBench MuSiQue q_idx=32 benchmark answer field before strict scan
+        # Strip ONLY the verified LongBench MuSiQue q_idx=32 + exact ID benchmark answer field before strict scan
         for m in obj.get("models", {}).values():
             rows = m.get("causal_splits", {}).get("musique", {}).get("rows", [])
-            if len(rows) > 32 and rows[32].get("q_idx", 32) == 32:
+            if (
+                len(rows) > 32
+                and rows[32].get("q_idx") == 32
+                and rows[32].get("id") == ALLOWED_MUSIQUE_ID
+            ):
                 for arm_v in rows[32].get("arms", {}).values():
                     if arm_v.get("ans") == "University of Toronto":
                         arm_v["ans"] = "<LONGBENCH_MUSIQUE_Q32_ANSWER>"
@@ -192,25 +207,29 @@ for p in sorted(pkg.rglob("*")):
     if strict_pat.search(check_bytes):
         hits.append(rel)
 
+    if p.suffix.lower() == ".pdf":
+        for m in STREAM_RE.finditer(raw):
+            chunk = m.group(1)
+            for payload in (chunk,):
+                try:
+                    dec = zlib.decompress(payload)
+                except Exception:
+                    continue
+                if strict_pat.search(dec):
+                    hits.append(f"{rel} (decoded PDF stream)")
+                    break
+
 if hits:
-    print("ERROR: Anonymity leak detected in staged files:", hits, file=sys.stderr)
+    print("ERROR: Anonymity leak detected in packaged files:", hits, file=sys.stderr)
     sys.exit(1)
 if review_hits:
-    print("ERROR: Internal review markers detected in staged files:", review_hits, file=sys.stderr)
+    print("ERROR: Internal review markers detected in packaged files:", review_hits, file=sys.stderr)
     sys.exit(1)
-print("Binary + text anonymity & review-marker scan: 0 hits across all staged files (exact field-level LongBench MuSiQue q_idx=32 allow-list).")
+print("Final binary + text + decoded-PDF-stream anonymity scan: 0 hits across all packaged files (exact field-level LongBench MuSiQue q_idx=32 allow-list).")
 PY
 
-# Fail-closed LaTeX compile gate on the staged anonymous paper
-TECTONIC="${TECTONIC:-$(command -v tectonic || echo "${ROOT}/.venv/bin/tectonic")}"
-if [[ ! -x "${TECTONIC}" ]]; then
-  echo "ERROR: tectonic binary not found; cannot verify staged anonymous PDF compilation (fail-closed)." >&2
-  exit 1
-fi
-(cd "${PKG}/paper" && "${TECTONIC}" -X compile --only-cached main_anonymous.tex)
-echo "Staged LaTeX compile gate PASSED (exit 0)."
-
-rm -f "${ARCHIVE}"
-# -X strips Unix UID/GID extra fields from the ZIP archive
-(cd "${STAGE}" && zip -rXq "${ARCHIVE}" "lmf-kv-anonymous")
+rm -f "${ARCHIVE}" "${ARCHIVE}.tmp"
+# -X strips Unix UID/GID extra fields from the ZIP archive; atomic rename prevents partial archive
+(cd "${STAGE}" && zip -rXq "${ARCHIVE}.tmp" "lmf-kv-anonymous")
+mv "${ARCHIVE}.tmp" "${ARCHIVE}"
 echo "Verified ZERO identity leaks & clean LaTeX compile. Built ${ARCHIVE} ($(du -h "${ARCHIVE}" | cut -f1))"

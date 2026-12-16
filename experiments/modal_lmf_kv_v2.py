@@ -473,7 +473,7 @@ def run_exp1_remote(n_passages: int = 200, n_comp: int = 40, n_causal: int = 50)
             gc.collect()
             torch.cuda.empty_cache()
 
-        # 3. Strictly fixed-selection compression & rank sweep (N=40, single-prewarm per query -> 12x faster, bit-exact!)
+        # 3. Fixed-selection compression & rank sweep (N=40, single-prewarm per query reusing dense page masks across configs)
         from lmf_kv.torch_engine import compress_gdn_affine
 
         eng_full = TorchPrefixBaselineEngine(model, tok, acl, system_prefix=SYS_PREFIX)

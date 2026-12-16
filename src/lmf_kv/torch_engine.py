@@ -718,7 +718,7 @@ class TorchLmfKvHybridEngine:
         b_both = torch.cat([beta_span, beta_span], dim=0)
         s0_both = torch.cat([eye, zeros_s0], dim=0)
 
-        # Adaptive sub-batch so chunk_b * h_v * seq_len <= 1_500_000 (~3 GB peak inside torch_chunk_gated_delta_rule, never OOM on 10k-tok passages)
+        # Adaptive sub-batch so chunk_b * h_v * seq_len <= 1_500_000 (keeps peak workspace bounded inside torch_chunk_gated_delta_rule)
         max_b = max(1, int(1_500_000 // max(1, h_v * seq_len)))
         chunk_b = min(2 * n_lin, max_b)
         if chunk_b >= 2 * n_lin:

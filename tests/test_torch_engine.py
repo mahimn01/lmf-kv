@@ -1,12 +1,13 @@
 """CPU regression tests for src/lmf_kv/torch_engine.py (no GPU required).
 
 Verifies real production paths:
-  1. Left-action affine extraction via `torch_chunk_gated_delta_rule` vs. sequential recurrence.
+  1. Independent float64 left-action recurrence (< 1e-11, rejecting reversed order) and direct comparison
+     against production `TorchLmfKvHybridEngine._extract_gdn_affine_batched` in float32 (< 1e-5).
   2. Mixed active/subthreshold heads, exact 0.01 boundary tie, and retained fp16 gamma (2 B/head).
   3. Per-row int8 quantization: zero-row masking, exact 1e-4 scale floor, and finiteness.
   4. Low-rank int8 compression, byte reduction, and explicit rejection of unsupported `mode="dense"`.
   5. Partial RoPE rotation composition via `_rope_shift_keys_torch` (rotated dims compose, tail unchanged).
-  6. `CompiledDocTorch` storage accounting and `_make_position_ids` geometry.
+  6. `CompiledDocTorch` storage accounting (both bf16 and fp32 exit dtypes) and `_make_position_ids` geometry.
   7. End-to-end tiny synthetic `Qwen3_5ForCausalLM` hybrid engine paths:
      - Immutable prefix cache across repeated `Prefix-Only` queries;
      - `Exit-Overwrite+Seam` short-passage boundary (`len <= w` stays live vs. `len > w` overwrites);
@@ -78,37 +79,54 @@ def _tiny_hybrid_model() -> Qwen3_5ForCausalLM:
 
 
 def test_production_gdn_affine_extraction_matches_left_action() -> None:
-    """Real `torch_chunk_gated_delta_rule` extraction matches left-action `P @ S_in + U` (and rejects right-action)."""
+    """Independent float64 left-action recurrence (< 1e-11) matches production `_extract_gdn_affine_batched` (< 1e-5)."""
     torch.manual_seed(42)
-    b, seq_len, h_v, dk = 1, 24, 2, 16
-    k = torch.randn(b, seq_len, h_v, dk, dtype=torch.float32)
-    v = torch.randn(b, seq_len, h_v, dk, dtype=torch.float32)
-    g = -0.05 * torch.rand(b, seq_len, h_v, dtype=torch.float32)
-    beta = 0.25 * torch.rand(b, seq_len, h_v, dtype=torch.float32)
-    s_in = torch.randn(b, h_v, dk, dk, dtype=torch.float32)
+    n_lin, seq_len, h_v, dk = 3, 24, 2, 16
+    k = torch.randn(n_lin, seq_len, h_v, dk, dtype=torch.float32)
+    v = torch.randn(n_lin, seq_len, h_v, dk, dtype=torch.float32)
+    g = -0.05 * torch.rand(n_lin, seq_len, h_v, dtype=torch.float32)
+    beta = 0.25 * torch.rand(n_lin, seq_len, h_v, dtype=torch.float32)
+    s_in = torch.randn(n_lin, h_v, dk, dk, dtype=torch.float32)
 
-    # Direct sequential evaluation via production kernel
-    _, s_seq = torch_chunk_gated_delta_rule(
-        k, k, v, g=g, beta=beta, initial_state=s_in, output_final_state=True, use_qk_l2norm_in_kernel=True
-    )
-    assert s_seq is not None
+    # 1. Independent exact float64 recurrence (with L2-normalized k matching HF `use_qk_l2norm_in_kernel=True`, eps=1e-6)
+    k64 = k.double()
+    k64 = k64 / (k64.norm(dim=-1, keepdim=True) + 1e-6)
+    v64 = v.double()
+    g64 = torch.exp(g.double())
+    b64 = beta.double()
+    eye64 = torch.eye(dk, dtype=torch.float64).view(1, 1, dk, dk).expand(n_lin, h_v, dk, dk).clone()
 
-    # Extract P (initial_state=I, v=0) and U (initial_state=0, v=v) via production kernel
-    eye = torch.eye(dk, dtype=torch.float32).view(1, 1, dk, dk).expand(b, h_v, dk, dk).contiguous()
-    zeros_s = torch.zeros_like(eye)
-    zeros_v = torch.zeros_like(v)
-    _, p_op = torch_chunk_gated_delta_rule(
-        k, k, zeros_v, g=g, beta=beta, initial_state=eye, output_final_state=True, use_qk_l2norm_in_kernel=True
-    )
-    _, u_op = torch_chunk_gated_delta_rule(
-        k, k, v, g=g, beta=beta, initial_state=zeros_s, output_final_state=True, use_qk_l2norm_in_kernel=True
-    )
-    assert p_op is not None and u_op is not None
+    s_seq64 = s_in.double().clone()
+    p_ref64 = eye64.clone()
+    u_ref64 = torch.zeros_like(eye64)
+    for t in range(seq_len):
+        kt = k64[:, t]  # (n_lin, h_v, dk)
+        vt = v64[:, t]  # (n_lin, h_v, dk)
+        gt = g64[:, t].unsqueeze(-1).unsqueeze(-1)  # (n_lin, h_v, 1, 1)
+        bt = b64[:, t].unsqueeze(-1).unsqueeze(-1)  # (n_lin, h_v, 1, 1)
+        kk = kt.unsqueeze(-1) * kt.unsqueeze(-2)
+        kv = kt.unsqueeze(-1) * vt.unsqueeze(-2)
+        a_t = gt * (eye64 - bt * kk)
+        b_t = bt * kv
+        s_seq64 = torch.matmul(a_t, s_seq64) + b_t
+        p_ref64 = torch.matmul(a_t, p_ref64)
+        u_ref64 = torch.matmul(a_t, u_ref64) + b_t
 
-    s_left = torch.matmul(p_op, s_in) + u_op
-    s_right = torch.matmul(s_in, p_op) + u_op
-    assert (s_left - s_seq).abs().max().item() < 1e-5
-    assert (s_right - s_seq).abs().max().item() > 1e-2
+    s_left64 = torch.matmul(p_ref64, s_in.double()) + u_ref64
+    s_right64 = torch.matmul(s_in.double(), p_ref64) + u_ref64
+    assert (s_left64 - s_seq64).abs().max().item() < 1e-11
+    assert (s_right64 - s_seq64).abs().max().item() > 1e-2
+
+    # 2. Direct call to real production `TorchLmfKvHybridEngine._extract_gdn_affine_batched` (float32)
+    model = _tiny_hybrid_model()
+    tok = _DummyTokenizer()
+    acl = InMemoryAcl()
+    eng = TorchLmfKvHybridEngine(model, tok, acl, system_prefix="sys", page_size=8, boundary_tokens=8)
+    p_prod, u_prod = eng._extract_gdn_affine_batched(k, v, g, beta)
+    s_prod = torch.matmul(p_prod.double(), s_in.double()) + u_prod.double()
+    assert (p_prod.double() - p_ref64).abs().max().item() < 1e-5
+    assert (u_prod.double() - u_ref64).abs().max().item() < 1e-5
+    assert (s_prod - s_seq64).abs().max().item() < 1e-5
 
 
 def test_mixed_active_subthreshold_heads_and_boundary_tie() -> None:
@@ -204,10 +222,11 @@ def test_partial_rope_rotation_composition() -> None:
 
 
 def test_storage_accounting_and_position_ids() -> None:
-    """`CompiledDocTorch` tracks bf16/fp32 exit state dtypes and Qwen3.5 3D position IDs."""
+    """`CompiledDocTorch` tracks both bf16 (25.5 MiB) and fp32 (49.5 MiB) exit state dtypes and Qwen3.5 3D position IDs."""
     exit_s_bf16 = torch.zeros((24, 32, 128, 128), dtype=torch.bfloat16)
+    exit_s_fp32 = torch.zeros((24, 32, 128, 128), dtype=torch.float32)
     exit_conv = torch.zeros((24, 1, 8192, 4), dtype=torch.bfloat16)
-    doc = CompiledDocTorch(
+    doc_bf16 = CompiledDocTorch(
         doc_id="d0",
         version=1,
         tokens=[1, 2, 3, 4],
@@ -215,8 +234,17 @@ def test_storage_accounting_and_position_ids() -> None:
         exit_gdn_S=exit_s_bf16,
         exit_conv=exit_conv,
     )
-    assert doc.linearkv_state_nbytes == 24 * 32 * 128 * 128 * 2 + 24 * 8192 * 4 * 2
-    assert doc.hypic_dense_state_nbytes == 24 * 8192 * 4 * 2
+    doc_fp32 = CompiledDocTorch(
+        doc_id="d0_fp32",
+        version=1,
+        tokens=[1, 2, 3, 4],
+        pages=[],
+        exit_gdn_S=exit_s_fp32,
+        exit_conv=exit_conv,
+    )
+    assert doc_bf16.linearkv_state_nbytes == 24 * 32 * 128 * 128 * 2 + 24 * 8192 * 4 * 2  # 25.5 MiB
+    assert doc_fp32.linearkv_state_nbytes == 24 * 32 * 128 * 128 * 4 + 24 * 8192 * 4 * 2  # 49.5 MiB
+    assert doc_bf16.hypic_dense_state_nbytes == 24 * 8192 * 4 * 2  # 1.5 MiB (omits exit S)
 
     pos35 = _make_position_ids(10, 4, torch.device("cpu"), is_qwen35=True)
     pos3 = _make_position_ids(10, 4, torch.device("cpu"), is_qwen35=False)

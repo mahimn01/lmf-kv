@@ -120,7 +120,7 @@ def build_macros(res_dir: Path) -> list[tuple[str, str]]:
         mt = m_tag_map[m_lbl]
         mv = exp1["models"][m_lbl]
 
-        # Gate 1 (explicitly reporting failure counts on preregistered Layer-0 0.001 threshold)
+        # Gate 1 (explicitly reporting failure counts on internal-plan Layer-0 0.001 target)
         g1 = mv["exactness_gate1"]
         add(f"gOne{mt}N", str(len(g1)))
         add(f"gOne{mt}SingleMatch", str(sum(1 for x in g1 if x["single_doc_match"])))
@@ -313,7 +313,7 @@ def build_macros(res_dir: Path) -> list[tuple[str, str]]:
             qs = sorted(by_q.keys())
             add(f"qa{mt}PoolN", str(len(qs)))
 
-            # Recompute unrounded pooled F1, Agree, KL, JSD, Recomp directly from the 180 JSONL rows (avoids double rounding!)
+            # Recompute pooled F1, Agree, KL, JSD, Recomp directly from the 180 four-decimal JSONL rows (avoids double rounding!)
             full_rows_f1 = float(np.mean([by_q[q]["Full-Prefill"]["f1"] * 100.0 for q in qs]))
             for aname, at in arm_tag_map.items():
                 if not all(aname in by_q[q] for q in qs):

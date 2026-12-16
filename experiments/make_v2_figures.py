@@ -131,60 +131,67 @@ def make_fig1(exp1: dict[str, Any], out_pdf: Path) -> None:
 
 
 def make_fig2(exp1: dict[str, Any], exp2: dict[str, Any], geom: dict[str, Any], out_pdf: Path) -> None:
-    """Fig 2: (a) Compatible 11-config Exp1 compression sweep (disputed row excluded); (b) Complete storage ledger on 9B."""
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(6.5, 2.95), dpi=300, gridspec_kw={"width_ratios": [1.08, 1.0]})
+    """Fig 2: (a) Mode-by-mode 11-config Exp1 compression dot plot (zero overlap); (b) 9B logical storage ledger."""
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(6.7, 3.15), dpi=300, gridspec_kw={"width_ratios": [1.05, 1.08]})
 
-    # Panel (a): 11 source-compatible Exp1 configs (disputed passage_linearkv_w8 withdrawn!)
-    for m_lbl, col_pg, col_hyp, mk in (
-        ("Qwen3.5-4B-bf16", "#2980b9", "#27ae60", "o"),
-        ("Qwen3.5-9B-bf16", "#154360", "#145a32", "s"),
-    ):
-        by_c = {r["config"]: r for r in exp1["models"][m_lbl]["fixed_selection_compression"]}
-        # Rank curve: Dense -> LR32 -> LR16 -> LR8 -> LR4 (5 connected rank-compression modes)
-        pg_order = ["page256_dense_bf16", "page256_lowrank32_int8", "page256_lowrank16_int8", "page256_lowrank8_int8", "page256_lowrank4_int8"]
-        px = [by_c[c]["gdn_total_mib_per_1k"] for c in pg_order]
-        py = [by_c[c]["kl_vs_dense_ref_mean"] for c in pg_order]
-        tag = "4B" if "4B" in m_lbl else "9B"
-        ax1.plot(px, py, color=col_pg, marker=mk, markersize=4.2, linewidth=1.35, linestyle="-" if tag == "4B" else "--", label=f"{tag} Page (vs Pg-D)")
-        # Unconnected zero-residual / zero-P page modes (do not imply interpolated rank trajectory)
-        sc_c = by_c["page256_scalar_int8"]
-        ax1.scatter(
-            [sc_c["gdn_total_mib_per_1k"]], [sc_c["kl_vs_dense_ref_mean"]],
-            facecolors="none", edgecolors=col_pg, marker=mk, s=34, linewidths=1.35, zorder=6,
-            label=f"{tag} Pg Scalar",
-        )
-        ng_c = by_c["page256_nogdn_prop"]
-        ax1.scatter(
-            [ng_c["gdn_total_mib_per_1k"]], [ng_c["kl_vs_dense_ref_mean"]],
-            color=col_pg, marker="x" if tag == "4B" else "+", s=40, linewidths=1.45, zorder=6,
-            label=f"{tag} Pg NoGDN",
-        )
-
-        # 4 passage-tail modes: Dense -> LR32 -> LR16 -> LR8 (all 11 compatible modes plotted!)
-        hy_order = ["passage_hypic_dense_w8", "passage_hypic_lr32_w8", "passage_hypic_lr16_w8", "passage_hypic_lr8_w8"]
-        hx = [by_c[c]["gdn_total_mib_per_1k"] for c in hy_order]
-        hy = [by_c[c]["kl_vs_dense_ref_mean"] for c in hy_order]
-        ax1.plot(hx, hy, color=col_hyp, marker=mk, markersize=4.4, linewidth=1.45, linestyle="-" if tag == "4B" else "--", label=f"{tag} Tail (vs T-D)")
-
-    ax1.axvline(31.25, color="#c0392b", linestyle=":", linewidth=1.2)
-    ax1.text(28.5, 0.275, "KV\n31.25", ha="right", fontsize=7.8, color="#c0392b", fontweight="bold")
-
+    # Panel (a): Mode-by-mode dot plot across all 11 source-compatible Exp1 modes (4B and 9B offset vertically -> 0 collisions)
+    by4 = {r["config"]: r for r in exp1["models"]["Qwen3.5-4B-bf16"]["fixed_selection_compression"]}
     by9 = {r["config"]: r for r in exp1["models"]["Qwen3.5-9B-bf16"]["fixed_selection_compression"]}
-    ax1.annotate("Tail LR8/16", xy=(by9["passage_hypic_lr16_w8"]["gdn_total_mib_per_1k"], by9["passage_hypic_lr16_w8"]["kl_vs_dense_ref_mean"]),
-                 xytext=(10.5, 0.145), fontsize=7.6, color="#145a32", fontweight="bold",
-                 arrowprops={"arrowstyle": "->", "color": "#145a32", "lw": 0.9})
-    ax1.annotate("Pg LR16", xy=(by9["page256_lowrank16_int8"]["gdn_total_mib_per_1k"], by9["page256_lowrank16_int8"]["kl_vs_dense_ref_mean"]),
-                 xytext=(98.0, 0.145), fontsize=7.6, color="#154360", fontweight="bold",
-                 arrowprops={"arrowstyle": "->", "color": "#154360", "lw": 0.9})
+    mode_specs = [
+        ("page256_dense_bf16", "Pg Dense"),
+        ("page256_lowrank32_int8", "Pg LR32"),
+        ("page256_lowrank16_int8", "Pg LR16"),
+        ("page256_lowrank8_int8", "Pg LR8"),
+        ("page256_lowrank4_int8", "Pg LR4"),
+        ("page256_scalar_int8", "Pg Scalar"),
+        ("page256_nogdn_prop", "Pg NoGDN"),
+        ("passage_hypic_dense_w8", "Tail Dense"),
+        ("passage_hypic_lr32_w8", "Tail LR32"),
+        ("passage_hypic_lr16_w8", "Tail LR16"),
+        ("passage_hypic_lr8_w8", "Tail LR8"),
+    ]
+    n_m = len(mode_specs)
+    ys = np.arange(n_m)[::-1]  # top-to-bottom order
+    y_off = 0.21  # guarantees >6 pt vertical separation between 4B and 9B markers on every row
 
-    ax1.set_xscale("log")
-    ax1.set_xlabel("Active GDN payload (MiB/1k, log)")
-    ax1.set_ylabel("Mean KL vs. own dense ref")
+    y_labels: list[str] = []
+    for idx, (cfg, short_lbl) in enumerate(mode_specs):
+        yi = float(ys[idx])
+        m4 = by4[cfg]["gdn_total_mib_per_1k"]
+        m9 = by9[cfg]["gdn_total_mib_per_1k"]
+        k4 = by4[cfg]["kl_vs_dense_ref_mean"]
+        k9 = by9[cfg]["kl_vs_dense_ref_mean"]
+        s4 = f"{m4 + 1e-9:.1f}"
+        s9 = f"{m9 + 1e-9:.1f}"
+        mib_str = s4 if s4 == s9 else f"{s4}/{s9}"
+        y_labels.append(f"{short_lbl} ({mib_str})")
+        # Subtle lollipop stem from 0 to marker for instant readability
+        ax1.hlines(yi + y_off, 0.0, k4, color="#85c1e9", linewidth=0.85, zorder=2)
+        ax1.hlines(yi - y_off, 0.0, k9, color="#7fb3d5", linewidth=0.85, zorder=2)
+        ax1.scatter(
+            [k4], [yi + y_off],
+            color="#2980b9", marker="o", s=24, zorder=4,
+            label="4B (vs own dense)" if idx == 0 else None,
+        )
+        ax1.scatter(
+            [k9], [yi - y_off],
+            color="#154360", marker="s", s=22, zorder=4,
+            label="9B (vs own dense)" if idx == 0 else None,
+        )
+
+    # Divider between 7 Page modes (top) and 4 Tail modes (bottom); labels placed in open right-hand whitespace
+    ax1.axhline(3.5, color="#7f8c8d", linestyle="--", linewidth=0.9, alpha=0.8)
+    ax1.text(0.355, 10.15, "Page (vs Pg-D)", ha="right", va="center", fontsize=6.8, color="#566573", style="italic")
+    ax1.text(0.355, 3.15, "Tail w=8 (vs T-D)", ha="right", va="top", fontsize=6.8, color="#145a32", style="italic")
+
+    ax1.set_yticks(ys)
+    ax1.set_yticklabels(y_labels, fontsize=6.8)
+    ax1.set_xlabel("Mean KL vs. own dense ref (nats)")
     ax1.set_title("(a) Compression Sweep (All 11 Valid Modes)")
-    ax1.set_xlim(10.0, 520.0)
-    ax1.set_ylim(-0.015, 0.39)
-    ax1.grid(True, which="both", linestyle="--", alpha=0.22)
-    ax1.legend(loc="upper right", frameon=True, framealpha=0.95, fontsize=6.9, borderpad=0.2, labelspacing=0.16)
+    ax1.set_xlim(-0.014, 0.365)
+    ax1.set_ylim(-0.6, n_m - 0.35)
+    ax1.grid(True, axis="x", linestyle="--", alpha=0.25)
+    ax1.legend(loc="lower right", frameon=True, framealpha=0.95, fontsize=6.8, borderpad=0.22, handletextpad=0.25)
 
     # Panel (b): Complete storage ledger on 9B showing exact U vs Conv vs P vs arbitrary-order S
     e1g = geom["exp1_2wiki_n40"]
@@ -218,14 +225,14 @@ def make_fig2(exp1: dict[str, Any], exp2: dict[str, Any], geom: dict[str, Any], 
         y_off = 0.9 if i == 4 else 1.8
         ax2.text(i, tot + y_off, f"{tot:.1f}", ha="center", va="bottom", fontsize=7.6, fontweight="bold")
     ax2.set_xticks(xb)
-    ax2.set_xticklabels([b[0] for b in bars], fontsize=7.0)
+    ax2.set_xticklabels([b[0] for b in bars], fontsize=6.8)
     ax2.set_ylabel("GDN storage (MiB / 1k tok)")
     ax2.set_title("(b) 9B Storage Ledger (U vs. P vs. S)")
-    ax2.set_ylim(0, 102)
+    ax2.set_ylim(0, 108)
     ax2.grid(True, axis="y", linestyle="--", alpha=0.25)
-    ax2.legend(loc="upper right", ncol=2, frameon=True, framealpha=0.95, fontsize=6.8, borderpad=0.2, labelspacing=0.15, columnspacing=0.45, handletextpad=0.3)
+    ax2.legend(loc="upper right", ncol=2, frameon=True, framealpha=0.95, fontsize=6.6, borderpad=0.2, labelspacing=0.15, columnspacing=0.4, handletextpad=0.28)
 
-    fig.tight_layout(w_pad=1.0)
+    fig.tight_layout(w_pad=1.2)
     fig.savefig(out_pdf, bbox_inches="tight", metadata=BLANK_META)
     plt.close(fig)
 
