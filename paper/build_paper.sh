@@ -3,23 +3,26 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TECTONIC="${TECTONIC:-$(command -v tectonic || echo "${ROOT}/.venv/bin/tectonic")}"
-if [[ ! -x "${TECTONIC}" && -x "${ROOT}/../lmf-clp/.venv/bin/tectonic" ]]; then
-  TECTONIC="${ROOT}/../lmf-clp/.venv/bin/tectonic"
-fi
 
 if [[ ! -x "${TECTONIC}" ]]; then
-  if command -v tectonic >/dev/null 2>&1; then
-    TECTONIC="$(command -v tectonic)"
-  else
-    echo "Error: tectonic binary not found." >&2
-    exit 1
-  fi
+  echo "Error: tectonic binary not found (install tectonic or set TECTONIC=/path/to/tectonic)." >&2
+  exit 1
 fi
 
-"${ROOT}/.venv/bin/python" "${ROOT}/experiments/export_v2_macros.py"
-"${ROOT}/.venv/bin/python" "${ROOT}/experiments/make_v2_figures.py"
+PYTHON="${PYTHON:-${ROOT}/.venv/bin/python}"
+if [[ ! -x "${PYTHON}" ]]; then
+  PYTHON="$(command -v python3)"
+fi
+
+"${PYTHON}" "${ROOT}/experiments/export_v2_macros.py"
+"${PYTHON}" "${ROOT}/experiments/make_v2_figures.py"
 
 cd "${ROOT}/paper"
-"${TECTONIC}" -X compile --only-cached main_preprint.tex
+BUILT=()
+if [[ -f "main_preprint.tex" ]]; then
+  "${TECTONIC}" -X compile --only-cached main_preprint.tex
+  BUILT+=("${ROOT}/paper/main_preprint.pdf")
+fi
 "${TECTONIC}" -X compile --only-cached main_anonymous.tex
-echo "Built ${ROOT}/paper/main_preprint.pdf and ${ROOT}/paper/main_anonymous.pdf"
+BUILT+=("${ROOT}/paper/main_anonymous.pdf")
+echo "Built: ${BUILT[*]}"

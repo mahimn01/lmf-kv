@@ -150,8 +150,8 @@ def compress_gdn_affine(
 ) -> CompressedGdnOpTorch:
     """Compress dense GDN affine pair (P: [L_lin, H_v, D_k, D_k], U: [L_lin, H_v, D_k, D_v]).
 
-    Uses deterministic 2-step GPU Cholesky-QR subspace iteration + tiny (r+8)x(r+8) Gram eigh
-    (~1000x faster than batched 128x128 cuSOLVER SVD on H100, matching <1e-5 spectral accuracy).
+    Uses seeded 2-step randomized subspace iteration with regularized Cholesky-QR orthonormalization
+    (QR fallback) and an (r+8)x(r+8) Gram eigendecomposition.
     """
     n_lin, h_v, d_k, d_v = u_stack.shape
     u_q, u_scale = quantize_int8_per_row(u_stack)
@@ -925,8 +925,8 @@ class TorchLmfKvHybridEngine:
 
     @torch.no_grad()
     def _score_pages_query(self, arts: list[CompiledDocTorch], q_toks: list[int]) -> list[tuple[int, int, float]]:
-        """Score every relocated page (doc_idx >= 1) via query-embedding cosine similarity at the final full-attention layer."""
-        # Fast query projection at first & last full-attention layers from raw query embeddings (zero extra full-context forward!)
+        """Score relocated pages (doc_idx >= 1) via query-suffix cosine similarity at the first full-attention layer."""
+        # Fast query projection at the first full-attention layer from raw suffix embeddings (zero extra context forward)
         q_ids = torch.tensor([q_toks], device=self.device, dtype=torch.long)
         h_q = self.text_model.embed_tokens(q_ids)  # [1, Q, H]
         # Score using the first full-attention layer (fast, query-dependent, no context pass)
@@ -1185,7 +1185,7 @@ class TorchLmfKvHybridEngine:
                         if self.is_hybrid:
                             assert art.exit_conv is not None
                             if mode in ("linearkv_zero", "linearkv_seam"):
-                                # LinearKV: overwrite exit state directly with the passage's isolated exit state (no P transport)
+                                # Exit-overwrite control: overwrite with isolated exit_gdn_S after the seam (distinct from published LinearKV Alg. 1)
                                 assert art.exit_gdn_S is not None
                                 s_exit = art.exit_gdn_S.float()
                                 for idx, li in enumerate(self.linear_indices):
@@ -1203,11 +1203,9 @@ class TorchLmfKvHybridEngine:
                                 for idx, li in enumerate(self.linear_indices):
                                     _set_lin_in_cache(cache, li, art.exit_conv[idx], s_out[idx].unsqueeze(0), cur_pos)
                 elif mode == "cacheblend_token" and not self.is_hybrid:
-                    # Pure-transformer token-level CacheBlend proxy: recompute top-k% of tokens by 1-layer value deviation
+                    # Wide-seam prefix control: recomputes the leading `ratio * art.num_tokens` tokens of each relocated passage + cached tail
                     ratio = self.refresh_ratio if self.refresh_ratio is not None else 0.165
                     k_re = max(1, min(art.num_tokens, int(round(ratio * art.num_tokens))))
-                    # Recompute first k_re tokens (or highest-deviation tokens via sequential prefix+cached suffix)
-                    # Faithful budget-matched recompute of top k_re tokens at passage start + cached tail
                     self._run_tokens(art.tokens[:k_re], cache)
                     cur_pos += k_re
                     recomp += k_re

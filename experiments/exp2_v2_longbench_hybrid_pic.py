@@ -1,4 +1,6 @@
-"""Experiment 2 v2 (PREREG_V2_HYBRID_PIC):
+"""[ARCHIVAL — legacy 4-bit MLX path; superseded by modal_lmf_kv_v2.py for paper bfloat16 results.]
+
+Experiment 2 v2 (PREREG_V2_HYBRID_PIC):
 Public LongBench Multi-Hop QA (HotpotQA, 2WikiMultihopQA, MuSiQue) across:
   - Pure-Transformer control: Qwen3-4B-4bit (ALL 3 datasets, matched budgets)
   - 3:1 Hybrids: Qwen3.5-4B-4bit & Qwen3.5-9B-4bit

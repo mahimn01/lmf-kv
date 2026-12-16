@@ -1,4 +1,6 @@
-"""Experiment 3 v2 (PREREG_V2_HYBRID_PIC):
+"""[ARCHIVAL — legacy 4-bit MLX path; superseded by modal_lmf_kv_v2.py for paper bfloat16 results.]
+
+Experiment 3 v2 (PREREG_V2_HYBRID_PIC):
 Isolated TTFT Latency, Offline Compile Cost, and Break-Even Reuse Benchmark.
 Run ONLY when no competing MLX/GPU workloads are active on the host.
 Uses randomized arm order, 3 repeats per query, symmetric pre-tokenized inputs, and reports median + p95 TTFT.

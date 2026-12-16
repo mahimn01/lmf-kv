@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build an identity-scrubbed anonymous supplementary archive for double-blind review.
 # Fails hard if ANY author name, affiliation, email, handle, or home-directory path leaks,
-# OR if the staged anonymous paper fails to compile with Tectonic.
+# OR if the staged anonymous paper fails to compile with Tectonic (fail-closed).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -76,13 +76,17 @@ pp = pkg / "pyproject.toml"
 if pp.exists():
     txt = pp.read_text(encoding="utf-8")
     txt = re.sub(r"authors\s*=\s*\[.*?\]", 'authors = [{ name = "Anonymous Authors" }]', txt, flags=re.S)
-    txt = re.sub(r"https://github\.com/[^\s\"']+", "https://anonymous.4open.science/r/lmf-kv", txt)
+    txt = re.sub(r"https://github\.com/[^\s\"']+", "<ANONYMIZED-REPO-URL>", txt)
     pp.write_text(txt, encoding="utf-8")
 
 rd = pkg / "README.md"
 if rd.exists():
     txt = rd.read_text(encoding="utf-8")
     txt = re.sub(r"\*\*Author:\*\*.*", "**Author:** Anonymous Authors", txt)
+    txt = txt.replace("[`paper/main_preprint.pdf`](paper/main_preprint.pdf)", "[`paper/main_anonymous.pdf`](paper/main_anonymous.pdf)")
+    txt = txt.replace("paper/main_preprint.pdf", "paper/main_anonymous.pdf")
+    txt = re.sub(r"^.*build_anonymous_supplement\.sh.*\n", "", txt, flags=re.M)
+    txt = re.sub(r"^.*scripts/.*\n", "", txt, flags=re.M)
     txt = re.sub(r"https://github\.com/mahimn[^\s\)\]]+", "<ANONYMIZED-REPO-URL>", txt, flags=re.I)
     txt = re.sub(r"mahimn[^\s\)\],]*", "anonymous", txt, flags=re.I)
     rd.write_text(txt, encoding="utf-8")
@@ -91,18 +95,32 @@ tex = pkg / "paper" / "main.tex"
 if tex.exists():
     txt = tex.read_text(encoding="utf-8")
     txt = replace_latex_command(txt, "author", r"\author{Anonymous Authors}")
-    txt = re.sub(r"https://github\.com/mahimn[^\s\}]+", "https://anonymous.example/lmf-kv", txt, flags=re.I)
+    # Collapse \ifdefined\BuildAnonymous ... \else ... \fi (without crossing an earlier \fi)
+    txt = re.sub(
+        r"\\ifdefined\\BuildAnonymous\s*\n((?:(?!\\fi\b).)*?)\n\\else\s*\n(?:(?!\\fi\b).)*?\n\\fi",
+        r"\1",
+        txt,
+        flags=re.S,
+    )
+    txt = re.sub(r"https://github\.com/mahimn[^\s\}]+", "", txt, flags=re.I)
     tex.write_text(txt, encoding="utf-8")
 
-# Patch staged build_paper.sh to compile anonymous PDF only (since main_preprint.tex is excluded)
-bsh = pkg / "paper" / "build_paper.sh"
-if bsh.exists():
-    txt = bsh.read_text(encoding="utf-8")
-    txt = re.sub(r'^".*main_preprint\.tex\n', "", txt, flags=re.M)
-    txt = txt.replace("main_preprint.pdf and ", "")
-    bsh.write_text(txt, encoding="utf-8")
+# Redact internal review-round tags in staged copy of PREREG_V2_HYBRID_PIC.md (repo copy kept untouched)
+prereg = pkg / "experiments" / "PREREG_V2_HYBRID_PIC.md"
+if prereg.exists():
+    txt = prereg.read_text(encoding="utf-8")
+    txt = (
+        "<!-- Anonymous supplement copy: internal review-round tags redacted; all technical specifications unchanged. -->\n"
+        + txt
+    )
+    txt = txt.replace(" (fixing M3, M4)", "")
+    txt = txt.replace(" (fixing M2, M4)", "")
+    txt = txt.replace(", fixing F3", "")
+    txt = txt.replace(" — fixing F3's `N=50` subset mismatch!", "")
+    txt = txt.replace(" (fixing M5)", "")
+    prereg.write_text(txt, encoding="utf-8")
 
-# Scrub identity markers in any markdown or script files
+# Scrub any remaining identity markers or personal workspace paths
 for p in pkg.rglob("*"):
     if not p.is_file() or p.suffix.lower() not in {".md", ".py", ".sh", ".tex", ".toml", ".txt"}:
         continue
@@ -116,40 +134,76 @@ for p in pkg.rglob("*"):
         p.write_text(txt, encoding="utf-8")
 PY
 
-# Full binary + text anonymity scan (including PDF streams)
+# Full binary + text anonymity scan (including PDF streams) with exact field-level allow-list
+# ONLY for the verified LongBench MuSiQue q_idx=32 gold/prediction string ("University of Toronto").
 python3 - "${PKG}" <<'PY'
-import pathlib, re, sys
+import json, pathlib, re, sys
 
 pkg = pathlib.Path(sys.argv[1])
-strict_pat = re.compile(rb"mahimn|patel|utoronto|university of toronto|/users/", re.I)
-# In LongBench MuSiQue q_idx=32, the Wikipedia ground-truth answer is literally "University of Toronto"
-result_pat = re.compile(rb"mahimn|patel|utoronto|/users/", re.I)
+strict_pat = re.compile(rb"mahimn|patel|utoronto|university of toronto|/users/|anonymous\.example", re.I)
+review_pat = re.compile(rb"fixing [MF]\d|fixes [MF]\d", re.I)
+ALLOWED_MUSIQUE_ID = "e956e4868d588132bd2de1926dc446d0975c2d7a45090cad"
+
 hits = []
+review_hits = []
 for p in sorted(pkg.rglob("*")):
     if not p.is_file():
         continue
     rel = str(p.relative_to(pkg))
-    pat = result_pat if rel.startswith("experiments/results/") else strict_pat
-    if pat.search(p.read_bytes()):
+    raw = p.read_bytes()
+
+    if p.suffix.lower() in {".md", ".py", ".sh", ".tex", ".toml", ".txt"}:
+        if review_pat.search(raw):
+            review_hits.append(rel)
+
+    if rel == "experiments/results/exp1_v2_h100_bf16.json":
+        obj = json.loads(raw.decode("utf-8"))
+        # Strip ONLY the verified LongBench MuSiQue q_idx=32 benchmark answer field before strict scan
+        for m in obj.get("models", {}).values():
+            rows = m.get("causal_splits", {}).get("musique", {}).get("rows", [])
+            if len(rows) > 32:
+                for arm_v in rows[32].get("arms", {}).values():
+                    if arm_v.get("ans") == "University of Toronto":
+                        arm_v["ans"] = "<LONGBENCH_MUSIQUE_Q32_ANSWER>"
+        check_bytes = json.dumps(obj).encode("utf-8")
+    elif rel.startswith("experiments/results/exp2_v2_") and rel.endswith("_rows.jsonl"):
+        cleaned_lines = []
+        for ln in raw.decode("utf-8").splitlines():
+            r = json.loads(ln)
+            if (
+                r.get("dataset") == "musique"
+                and r.get("q_idx") == 32
+                and r.get("id") == ALLOWED_MUSIQUE_ID
+                and r.get("pred") == "University of Toronto"
+            ):
+                r["pred"] = "<LONGBENCH_MUSIQUE_Q32_PRED>"
+            cleaned_lines.append(json.dumps(r))
+        check_bytes = "\n".join(cleaned_lines).encode("utf-8")
+    else:
+        check_bytes = raw
+
+    if strict_pat.search(check_bytes):
         hits.append(rel)
+
 if hits:
     print("ERROR: Anonymity leak detected in staged files:", hits, file=sys.stderr)
     sys.exit(1)
-print("Binary + text anonymity scan: 0 hits across all staged files.")
+if review_hits:
+    print("ERROR: Internal review markers detected in staged files:", review_hits, file=sys.stderr)
+    sys.exit(1)
+print("Binary + text anonymity & review-marker scan: 0 hits across all staged files (exact field-level LongBench MuSiQue q_idx=32 allow-list).")
 PY
 
-# Hard LaTeX compile gate on the staged anonymous paper
+# Fail-closed LaTeX compile gate on the staged anonymous paper
 TECTONIC="${TECTONIC:-$(command -v tectonic || echo "${ROOT}/.venv/bin/tectonic")}"
-if [[ ! -x "${TECTONIC}" && -x "${ROOT}/../lmf-clp/.venv/bin/tectonic" ]]; then
-  TECTONIC="${ROOT}/../lmf-clp/.venv/bin/tectonic"
+if [[ ! -x "${TECTONIC}" ]]; then
+  echo "ERROR: tectonic binary not found; cannot verify staged anonymous PDF compilation (fail-closed)." >&2
+  exit 1
 fi
-if [[ -x "${TECTONIC}" ]]; then
-  (cd "${PKG}/paper" && "${TECTONIC}" -X compile --only-cached main_anonymous.tex)
-  echo "Staged LaTeX compile gate PASSED (exit 0)."
-else
-  echo "WARNING: tectonic not found; skipped staged LaTeX compile gate." >&2
-fi
+(cd "${PKG}/paper" && "${TECTONIC}" -X compile --only-cached main_anonymous.tex)
+echo "Staged LaTeX compile gate PASSED (exit 0)."
 
 rm -f "${ARCHIVE}"
-(cd "${STAGE}" && zip -rq "${ARCHIVE}" "lmf-kv-anonymous")
+# -X strips Unix UID/GID extra fields from the ZIP archive
+(cd "${STAGE}" && zip -rXq "${ARCHIVE}" "lmf-kv-anonymous")
 echo "Verified ZERO identity leaks & clean LaTeX compile. Built ${ARCHIVE} ($(du -h "${ARCHIVE}" | cut -f1))"

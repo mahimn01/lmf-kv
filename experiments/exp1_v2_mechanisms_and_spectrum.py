@@ -1,4 +1,6 @@
-"""Experiment 1 v2 (PREREG_V2_HYBRID_PIC):
+"""[ARCHIVAL — legacy 4-bit MLX path; superseded by modal_lmf_kv_v2.py for paper bfloat16 results.]
+
+Experiment 1 v2 (PREREG_V2_HYBRID_PIC):
   1. Real-weights exactness ladder (Gate #1) on Qwen3.5-4B-4bit & Qwen3.5-9B-4bit;
   2. 200-passage head-decay & singular-value spectrum (per-page 256 & per-passage tail w=8) on BOTH 4B & 9B;
   3. Strictly fixed-selection compression KL + rank sweep (r in {4, 8, 16, 32}) + exact state vs. operator byte accounting;
@@ -223,7 +225,7 @@ def run_spectrum_and_rank_study(
 def run_fixed_selection_compression_study(
     model: Any, tok: Any, model_label: str, items: list[dict[str, Any]], n_queries: int = 40
 ) -> list[dict[str, Any]]:
-    """Compare storage (separated state vs operator bytes!) & KL under STRICTLY FIXED page selection (fixes M1, M2, M4)."""
+    """Legacy MLX archival script: compare separated state vs operator bytes and KL under fixed page selection."""
     print(f"\n=== [{model_label}] Fixed-Selection Compression & Rank Sweep (N={n_queries}) ===", flush=True)
     acl = InMemoryAcl()
     acl.add_user("u0", {"g0"})

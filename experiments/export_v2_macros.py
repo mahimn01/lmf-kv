@@ -33,6 +33,31 @@ def _paired_perm_p(a: list[float], b: list[float], n_perm: int = 10000, seed: in
     return float((np.sum(null >= obs - 1e-12) + 1) / (n_perm + 1))
 
 
+def _exact_sign_flip_p(a_frac: list[float], b_frac: list[float], scale: int = 10000) -> float:
+    """Exact two-sided paired sign-flip p-value via probability DP on integer-scaled differences."""
+    diffs = [int(round((x - y) * scale)) for x, y in zip(a_frac, b_frac)]
+    nz = [abs(v) for v in diffs if v != 0]
+    obs = abs(sum(diffs))
+    if not nz or obs == 0:
+        return 1.0
+    total = sum(nz)
+    # Represent distribution of sum of (+w_i or -w_i) via subset sum S_pos = sum of chosen +w_i:
+    # signed_sum = 2 * S_pos - total, so |signed_sum| >= obs iff 2*S_pos >= total + obs or 2*S_pos <= total - obs.
+    dp = np.zeros(total + 1, dtype=np.float64)
+    dp[0] = 1.0
+    cur_max = 0
+    for w in nz:
+        nxt = dp[: cur_max + w + 1].copy()
+        nxt[: cur_max + 1] *= 0.5
+        nxt[w : cur_max + w + 1] += 0.5 * dp[: cur_max + 1]
+        dp[: cur_max + w + 1] = nxt
+        cur_max += w
+    hi_cut = (total + obs + 1) // 2
+    lo_cut = (total - obs) // 2
+    p = float(dp[hi_cut:].sum() + dp[: lo_cut + 1].sum())
+    return min(1.0, p)
+
+
 def _holm(pvals: dict[str, float]) -> dict[str, float]:
     m = len(pvals)
     ordered = sorted(pvals.items(), key=lambda kv: kv[1])
@@ -95,7 +120,7 @@ def build_macros(res_dir: Path) -> list[tuple[str, str]]:
         mt = m_tag_map[m_lbl]
         mv = exp1["models"][m_lbl]
 
-        # Gate 1
+        # Gate 1 (explicitly reporting failure counts on preregistered Layer-0 0.001 threshold)
         g1 = mv["exactness_gate1"]
         add(f"gOne{mt}N", str(len(g1)))
         add(f"gOne{mt}SingleMatch", str(sum(1 for x in g1 if x["single_doc_match"])))
@@ -103,6 +128,7 @@ def build_macros(res_dir: Path) -> list[tuple[str, str]]:
         add(f"gOne{mt}MaxSingleKl", f"{max(x['single_doc_kl'] for x in g1):.4f}")
         add(f"gOne{mt}MaxRefOneKl", f"{max(x['refresh1_kl'] for x in g1):.4f}")
         add(f"gOne{mt}MaxLZeroRel", f"{max(x['layer0_tail_seam8_rel_l2'] for x in g1):.4f}")
+        add(f"gOne{mt}LZeroFailCount", str(sum(1 for x in g1 if x["layer0_tail_seam8_rel_l2"] >= 1e-3)))
 
         # Spectrum
         sp = mv["spectrum_200_passages"]
@@ -275,8 +301,10 @@ def build_macros(res_dir: Path) -> list[tuple[str, str]]:
                 add(f"qa{mt}Pool{at}Recomp", f"{mrec:.1f}")
                 add(f"qa{mt}Pool{at}Gdn", f"{mgdn:.2f}")
 
-        # Pooled N=180 paired bootstrap CIs and Holm-corrected permutation tests from per-query JSONL rows
+        # Pooled N=180 means, paired bootstrap CIs, MC permutation tests, and exact sign-flip sensitivity from JSONL rows
         row_path = res_dir / f"exp2_v2_{m_lbl}_rows.jsonl"
+        man_path = res_dir / "exp2_geometry_manifest.json"
+        geom = json.loads(man_path.read_text(encoding="utf-8")) if man_path.exists() else {}
         if row_path.exists():
             raw_rows = [json.loads(ln) for ln in row_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
             by_q: dict[tuple[str, int], dict[str, dict[str, Any]]] = {}
@@ -284,6 +312,97 @@ def build_macros(res_dir: Path) -> list[tuple[str, str]]:
                 by_q.setdefault((r["dataset"], int(r["q_idx"])), {})[r["arm"]] = r
             qs = sorted(by_q.keys())
             add(f"qa{mt}PoolN", str(len(qs)))
+
+            # Recompute unrounded pooled F1, Agree, KL, JSD, Recomp directly from the 180 JSONL rows (avoids double rounding!)
+            full_rows_f1 = float(np.mean([by_q[q]["Full-Prefill"]["f1"] * 100.0 for q in qs]))
+            for aname, at in arm_tag_map.items():
+                if not all(aname in by_q[q] for q in qs):
+                    continue
+                mf1 = float(np.mean([by_q[q][aname]["f1"] * 100.0 for q in qs]))
+                mag = float(np.mean([by_q[q][aname]["agree_full"] * 100.0 for q in qs]))
+                mkl = float(np.mean([by_q[q][aname]["kl"] for q in qs]))
+                mjsd = float(np.mean([by_q[q][aname]["jsd"] for q in qs]))
+                mrec = float(np.mean([by_q[q][aname]["recomp_frac"] * 100.0 for q in qs]))
+                rec_pct = (100.0 * mf1 / full_rows_f1) if full_rows_f1 > 0 else 0.0
+                # Override split-rounded macro averages with exact row-level pooled means
+                macros[:] = [(k, v) for (k, v) in macros if k not in {
+                    f"qa{mt}Pool{at}FOne", f"qa{mt}Pool{at}RecPct", f"qa{mt}Pool{at}Agree",
+                    f"qa{mt}Pool{at}Kl", f"qa{mt}Pool{at}Jsd", f"qa{mt}Pool{at}Recomp",
+                }]
+                add(f"qa{mt}Pool{at}FOne", f"{mf1:.2f}")
+                add(f"qa{mt}Pool{at}RecPct", f"{rec_pct:.1f}")
+                add(f"qa{mt}Pool{at}Agree", f"{mag:.1f}")
+                add(f"qa{mt}Pool{at}Kl", f"{mkl:.3f}")
+                add(f"qa{mt}Pool{at}Jsd", f"{mjsd:.3f}")
+                add(f"qa{mt}Pool{at}Recomp", f"{mrec:.1f}")
+
+            # Matched HotpotQA N=25 timing-subset (q_idx 1..25) F1 recovery for Figure 3(d) & Section 5
+            hp25_qs = [("hotpotqa", qi) for qi in range(1, 26) if ("hotpotqa", qi) in by_q]
+            if hp25_qs:
+                hp25_full = float(np.mean([by_q[q]["Full-Prefill"]["f1"] * 100.0 for q in hp25_qs]))
+                for aname, at in arm_tag_map.items():
+                    if not all(aname in by_q[q] for q in hp25_qs):
+                        continue
+                    f25 = float(np.mean([by_q[q][aname]["f1"] * 100.0 for q in hp25_qs]))
+                    r25 = 100.0 * f25 / max(hp25_full, 1e-6)
+                    add(f"qa{mt}HpSub{at}FOne", f"{f25:.2f}")
+                    add(f"qa{mt}HpSub{at}RecPct", f"{r25:.1f}")
+
+            # Relocated-token refresh fraction diagnostics from geometry manifest
+            tok_key = "Qwen3.5" if "Qwen3.5" in m_lbl else "Qwen3-4B"
+            if geom and tok_key in geom.get("exp2_splits", {}):
+                sp_g = geom["exp2_splits"][tok_key]
+                for aname, rtag, nom in (
+                    ("QuerySelect-GDN (15%)", "QsFifteen", 15.0),
+                    ("QuerySelect-GDN (25%)", "QsTwentyFive", 25.0),
+                    ("QuerySelect-Page (15%)", "QsFifteen", 15.0),
+                    ("QuerySelect-Page (25%)", "QsTwentyFive", 25.0),
+                ):
+                    if not all(aname in by_q[q] for q in qs):
+                        continue
+                    rel_pcts = []
+                    exceed_cnt = 0
+                    for ds_k, qi in qs:
+                        qt = sp_g[ds_k]["per_q_doc_tokens"][qi]
+                        qr = sp_g[ds_k]["per_q_reloc_tokens"][qi]
+                        rf = by_q[(ds_k, qi)][aname]["recomp_frac"]
+                        rel_pcts.append(100.0 * (rf * qt) / max(1, qr))
+                        # Conservative lower bound of 4-decimal rounding interval (half-ULP = 5e-5)
+                        if 100.0 * ((rf - 5e-5) * qt) / max(1, qr) > nom:
+                            exceed_cnt += 1
+                    add(f"qa{mt}{rtag}RelocMeanPct", f"{float(np.mean(rel_pcts)):.2f}")
+                    add(f"qa{mt}{rtag}RelocMaxPct", f"{float(np.max(rel_pcts)):.1f}")
+                    add(f"qa{mt}{rtag}RelocExceedCnt", str(exceed_cnt))
+
+                # Complete storage ledger for hybrids (reported + fixed-order first S + arbitrary-order all-passage S + token-weighted MiB/1k)
+                if "Qwen3.5" in m_lbl:
+                    tot_toks_all = sum(sp_g[d]["total_doc_tokens"] for d in ("hotpotqa", "2wikimqa", "musique"))
+                    lr_weighted_num = 0.0
+                    for ds_k, dt in ds_tags.items():
+                        ds_toks = sp_g[ds_k]["total_doc_tokens"]
+                        lr_rep = mv["datasets"][ds_k]["arms"]["HYPIC-LowRank16 (w=32)"]["gdn_total_mib_per_1k"]
+                        lr_weighted_num += lr_rep * ds_toks
+                        fx_s = sp_g[ds_k]["fixed_first_s_mib_per_1k"]
+                        ar_s = sp_g[ds_k]["arbitrary_all_s_mib_per_1k"]
+                        add(f"stor{mt}{dt}FixedS", f"{fx_s:.2f}")
+                        add(f"stor{mt}{dt}ArbS", f"{ar_s:.2f}")
+                        add(f"stor{mt}{dt}HypLrFixedTot", f"{lr_rep + fx_s:.2f}")
+                        add(f"stor{mt}{dt}HypLrArbTot", f"{lr_rep + ar_s:.2f}")
+                    add(f"stor{mt}PoolHypLrTokWgt", f"{lr_weighted_num / max(1, tot_toks_all):.2f}")
+
+                # 2Wiki share of Q25 residual gap vs Full-Prefill
+                if "Qwen3.5" in m_lbl:
+                    gaps = {}
+                    for ds_k in ("hotpotqa", "2wikimqa", "musique"):
+                        f_full = float(np.mean([by_q[(ds_k, qi)]["Full-Prefill"]["f1"] * 100.0 for qi in range(60)]))
+                        f_q25 = float(np.mean([by_q[(ds_k, qi)]["QuerySelect-GDN (25%)"]["f1"] * 100.0 for qi in range(60)]))
+                        gaps[ds_k] = f_full - f_q25
+                    tot_gap = sum(gaps.values())
+                    add(f"qa{mt}GapHotpotQTwentyFive", f"{gaps['hotpotqa']:.2f}")
+                    add(f"qa{mt}GapTwoWikiQTwentyFive", f"{gaps['2wikimqa']:.2f}")
+                    add(f"qa{mt}GapMusiqueQTwentyFive", f"{gaps['musique']:.2f}")
+                    add(f"qa{mt}GapTwoWikiSharePct", f"{100.0 * gaps['2wikimqa'] / max(tot_gap, 1e-6):.1f}")
+
             if "Qwen3.5" in m_lbl:
                 pool_pairs = [
                     ("HypVsLinKv", "HYPIC-Dense (w=32)", "LinearKV + Seam (w=32)"),
@@ -307,13 +426,16 @@ def build_macros(res_dir: Path) -> list[tuple[str, str]]:
                     ("QsVsZero", "QuerySelect-Page (15%)", "Zero-Refresh"),
                 ]
             p_raw_f1: dict[str, float] = {}
+            p_ex_f1: dict[str, float] = {}
             p_raw_ag: dict[str, float] = {}
             p_raw_kl: dict[str, float] = {}
             for ptag, arm_a, arm_b in pool_pairs:
                 if not all(arm_a in by_q[q] and arm_b in by_q[q] for q in qs):
                     continue
-                af1 = [by_q[q][arm_a]["f1"] * 100.0 for q in qs]
-                bf1 = [by_q[q][arm_b]["f1"] * 100.0 for q in qs]
+                af1_frac = [by_q[q][arm_a]["f1"] for q in qs]
+                bf1_frac = [by_q[q][arm_b]["f1"] for q in qs]
+                af1 = [x * 100.0 for x in af1_frac]
+                bf1 = [x * 100.0 for x in bf1_frac]
                 aag = [by_q[q][arm_a]["agree_full"] * 100.0 for q in qs]
                 bag = [by_q[q][arm_b]["agree_full"] * 100.0 for q in qs]
                 akl = [by_q[q][arm_a]["kl"] for q in qs]
@@ -327,18 +449,77 @@ def build_macros(res_dir: Path) -> list[tuple[str, str]]:
                 add(f"qa{mt}Pool{ptag}DiffAgree", _fmt_signed(dag, 1))
                 add(f"qa{mt}Pool{ptag}DiffKl", _fmt_signed(dkl, 3))
                 p_raw_f1[ptag] = _paired_perm_p(af1, bf1)
+                p_ex_f1[ptag] = _exact_sign_flip_p(af1_frac, bf1_frac)
                 p_raw_ag[ptag] = _paired_perm_p(aag, bag)
                 p_raw_kl[ptag] = _paired_perm_p(akl, bkl)
             p_holm_f1 = _holm(p_raw_f1)
+            p_holm_ex_f1 = _holm(p_ex_f1)
             p_holm_ag = _holm(p_raw_ag)
             p_holm_kl = _holm(p_raw_kl)
             for ptag in p_raw_f1:
                 add(f"qa{mt}Pool{ptag}PRawFOne", _tex_p(p_raw_f1[ptag]))
                 add(f"qa{mt}Pool{ptag}PHolmFOne", _tex_p(p_holm_f1[ptag]))
+                add(f"qa{mt}Pool{ptag}PExactFOne", _tex_p(p_ex_f1[ptag]))
+                add(f"qa{mt}Pool{ptag}PHolmExactFOne", _tex_p(p_holm_ex_f1[ptag]))
                 add(f"qa{mt}Pool{ptag}PRawAgree", _tex_p(p_raw_ag[ptag]))
                 add(f"qa{mt}Pool{ptag}PHolmAgree", _tex_p(p_holm_ag[ptag]))
                 add(f"qa{mt}Pool{ptag}PRawKl", _tex_p(p_raw_kl[ptag]))
                 add(f"qa{mt}Pool{ptag}PHolmKl", _tex_p(p_holm_kl[ptag]))
+
+            # Exploratory unadjusted contrasts requested in review (Q25 vs Zero-Refresh, Q25 vs Q15)
+            if "Qwen3.5" in m_lbl:
+                for ptag, arm_a, arm_b in (
+                    ("QsTwentyFiveVsZero", "QuerySelect-GDN (25%)", "Zero-Refresh (lr16)"),
+                    ("QsTwentyFiveVsQsFifteen", "QuerySelect-GDN (25%)", "QuerySelect-GDN (15%)"),
+                ):
+                    af1 = [by_q[q][arm_a]["f1"] * 100.0 for q in qs]
+                    bf1 = [by_q[q][arm_b]["f1"] * 100.0 for q in qs]
+                    df1, lo, hi = _paired_boot_ci(af1, bf1)
+                    add(f"qa{mt}Pool{ptag}DiffFOne", _fmt_signed(df1, 2))
+                    add(f"qa{mt}Pool{ptag}CiLo", _fmt_signed(lo, 1))
+                    add(f"qa{mt}Pool{ptag}CiHi", _fmt_signed(hi, 1))
+
+    # Exp1 storage decomposition (U vs Conv1d) and non-question suffix share from geometry manifest
+    man_path = res_dir / "exp2_geometry_manifest.json"
+    if man_path.exists():
+        geom = json.loads(man_path.read_text(encoding="utf-8"))
+        e1g = geom["exp1_2wiki_n40"]
+        add("compPgUIntEight", f"{e1g['page_u_int8_mib_per_1k']:.2f}")
+        add("compPgConv", f"{e1g['page_conv_mib_per_1k']:.2f}")
+        add("compTailUIntEight", f"{e1g['tail_u_int8_mib_per_1k']:.2f}")
+        add("compTailConv", f"{e1g['tail_conv_mib_per_1k']:.2f}")
+        add("compExitFpThirtyTwo", f"{e1g['exit_s_fp32_plus_conv_mib_per_1k']:.2f}")
+        add("compExitBfSixteen", f"{e1g['exit_s_bf16_plus_conv_mib_per_1k']:.2f}")
+        add("compGammaBytes", str(e1g["gamma_floor_bytes_per_span"]))
+        by9_pg_tot = {r["config"]: r for r in exp1["models"]["Qwen3.5-9B-bf16"]["fixed_selection_compression"]}["page256_lowrank16_int8"]["gdn_total_mib_per_1k"]
+        add("compNineBPgUPct", f"{100.0 * e1g['page_u_int8_mib_per_1k'] / by9_pg_tot:.1f}")
+        add("compNineBPgConvPct", f"{100.0 * e1g['page_conv_mib_per_1k'] / by9_pg_tot:.1f}")
+        add("compNineBPgStPct", f"{100.0 * (e1g['page_u_int8_mib_per_1k'] + e1g['page_conv_mib_per_1k']) / by9_pg_tot:.1f}")
+        add("sufNonQPurePct", f"{geom['query_suffix_non_question_median_pct']['Qwen3-4B']:.1f}")
+        add("sufNonQHybPct", f"{geom['query_suffix_non_question_median_pct']['Qwen3.5']:.1f}")
+        add("lbSnapshotRev", str(geom["longbench_revision"]))
+
+    # Cross-checkpoint matched-question interaction: (9B LR16 - Dense) - (4B LR16 - Dense)
+    r4_p = res_dir / "exp2_v2_Qwen3.5-4B-bf16_rows.jsonl"
+    r9_p = res_dir / "exp2_v2_Qwen3.5-9B-bf16_rows.jsonl"
+    if r4_p.exists() and r9_p.exists():
+        def _load_by_q(p: Path) -> dict[tuple[str, int], dict[str, float]]:
+            out: dict[tuple[str, int], dict[str, float]] = {}
+            for ln in p.read_text(encoding="utf-8").splitlines():
+                if ln.strip():
+                    rec = json.loads(ln)
+                    out.setdefault((rec["dataset"], int(rec["q_idx"])), {})[rec["arm"]] = rec["f1"] * 100.0
+            return out
+        b4, b9 = _load_by_q(r4_p), _load_by_q(r9_p)
+        qs_c = sorted(set(b4) & set(b9))
+        d9 = [b9[q]["HYPIC-LowRank16 (w=32)"] - b9[q]["HYPIC-Dense (w=32)"] for q in qs_c]
+        d4 = [b4[q]["HYPIC-LowRank16 (w=32)"] - b4[q]["HYPIC-Dense (w=32)"] for q in qs_c]
+        di, dlo, dhi = _paired_boot_ci(d9, d4)
+        pi = _paired_perm_p(d9, d4)
+        add("qaInterLrDenseDiff", _fmt_signed(di, 2))
+        add("qaInterLrDenseCiLo", _fmt_signed(dlo, 1))
+        add("qaInterLrDenseCiHi", _fmt_signed(dhi, 1))
+        add("qaInterLrDensePRaw", _tex_p(pi))
 
     # Hardware GPU labels
     add("expOneGpu", str(exp1.get("gpu", "NVIDIA H200")))
