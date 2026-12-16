@@ -1,0 +1,83 @@
+{
+  "gpu": "NVIDIA H100 80GB HBM3",
+  "dtype": "bfloat16",
+  "models": {
+    "Qwen3.5-4B-bf16": [
+      {
+        "q_idx": 0,
+        "n_passages": 10,
+        "single_doc_kl": 0.005396,
+        "single_doc_match": true,
+        "layer0_tail_seam8_rel_l2": 0.004317,
+        "refresh1_kl": 5.6e-05,
+        "refresh1_match": true
+      },
+      {
+        "q_idx": 1,
+        "n_passages": 9,
+        "single_doc_kl": 0.001885,
+        "single_doc_match": false,
+        "layer0_tail_seam8_rel_l2": 0.004002,
+        "refresh1_kl": 0.001395,
+        "refresh1_match": true
+      },
+      {
+        "q_idx": 2,
+        "n_passages": 10,
+        "single_doc_kl": 0.001214,
+        "single_doc_match": false,
+        "layer0_tail_seam8_rel_l2": 0.003088,
+        "refresh1_kl": 2.8e-05,
+        "refresh1_match": true
+      },
+      {
+        "q_idx": 3,
+        "n_passages": 10,
+        "single_doc_kl": 0.00214,
+        "single_doc_match": true,
+        "layer0_tail_seam8_rel_l2": 0.003651,
+        "refresh1_kl": 0.001765,
+        "refresh1_match": true
+      },
+      {
+        "q_idx": 4,
+        "n_passages": 10,
+        "single_doc_kl": 0.00059,
+        "single_doc_match": true,
+        "layer0_tail_seam8_rel_l2": 0.003884,
+        "refresh1_kl": 5.7e-05,
+        "refresh1_match": true
+      }
+    ],
+    "Qwen3-4B-bf16": [
+      {
+        "q_idx": 0,
+        "n_passages": 10,
+        "single_doc_kl": 0.0,
+        "single_doc_match": true,
+        "layer0_tail_seam8_rel_l2": 0.0,
+        "refresh1_kl": 0.0,
+        "refresh1_match": true
+      },
+      {
+        "q_idx": 1,
+        "n_passages": 9,
+        "single_doc_kl": 0.0,
+        "single_doc_match": true,
+        "layer0_tail_seam8_rel_l2": 0.0,
+        "refresh1_kl": 0.0,
+        "refresh1_match": true
+      },
+      {
+        "q_idx": 2,
+        "n_passages": 10,
+        "single_doc_kl": 2e-06,
+        "single_doc_match": true,
+        "layer0_tail_seam8_rel_l2": 0.0,
+        "refresh1_kl": 3.3e-05,
+        "refresh1_match": true
+      }
+    ]
+  },
+  "elapsed_sec": 365.3
+}

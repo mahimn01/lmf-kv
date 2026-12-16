@@ -1,0 +1,135 @@
+{
+  "gpu": "NVIDIA H100 80GB HBM3",
+  "dtype": "bfloat16",
+  "n_queries": 25,
+  "n_repeats": 3,
+  "models": {
+    "Qwen3-4B-bf16": {
+      "median_doc_tokens": 14996,
+      "compile_page_median_ms": 1017.33,
+      "compile_hypic_median_ms": 1017.33,
+      "compile_linearkv_median_ms": 1017.33,
+      "arms": {
+        "Full-Prefill": {
+          "ttft_median_ms": 322.5,
+          "ttft_p95_ms": 403.68,
+          "speedup_vs_full": 1.0,
+          "breakeven_queries": null
+        },
+        "Prefix-Only (d0)": {
+          "ttft_median_ms": 619.2,
+          "ttft_p95_ms": 948.72,
+          "speedup_vs_full": 0.52,
+          "breakeven_queries": null
+        },
+        "EPIC-style Seam (w=32)": {
+          "ttft_median_ms": 526.83,
+          "ttft_p95_ms": 881.84,
+          "speedup_vs_full": 0.61,
+          "breakeven_queries": null
+        },
+        "QuerySelect-Page (15%)": {
+          "ttft_median_ms": 626.02,
+          "ttft_p95_ms": 1171.53,
+          "speedup_vs_full": 0.52,
+          "breakeven_queries": null
+        },
+        "QuerySelect-Page (25%)": {
+          "ttft_median_ms": 827.97,
+          "ttft_p95_ms": 1395.38,
+          "speedup_vs_full": 0.39,
+          "breakeven_queries": null
+        }
+      }
+    },
+    "Qwen3.5-4B-bf16": {
+      "median_doc_tokens": 15101,
+      "compile_page_median_ms": 2012.03,
+      "compile_hypic_median_ms": 1429.04,
+      "compile_linearkv_median_ms": 614.83,
+      "arms": {
+        "Full-Prefill": {
+          "ttft_median_ms": 321.1,
+          "ttft_p95_ms": 375.26,
+          "speedup_vs_full": 1.0,
+          "breakeven_queries": null
+        },
+        "Prefix-Only (d0)": {
+          "ttft_median_ms": 458.66,
+          "ttft_p95_ms": 694.07,
+          "speedup_vs_full": 0.7,
+          "breakeven_queries": null
+        },
+        "LinearKV + Seam (w=32)": {
+          "ttft_median_ms": 505.0,
+          "ttft_p95_ms": 965.67,
+          "speedup_vs_full": 0.64,
+          "breakeven_queries": null
+        },
+        "HYPIC-LowRank16 (w=32)": {
+          "ttft_median_ms": 507.28,
+          "ttft_p95_ms": 942.93,
+          "speedup_vs_full": 0.63,
+          "breakeven_queries": null
+        },
+        "QuerySelect-GDN (15%)": {
+          "ttft_median_ms": 710.6,
+          "ttft_p95_ms": 1192.86,
+          "speedup_vs_full": 0.45,
+          "breakeven_queries": null
+        },
+        "QuerySelect-GDN (25%)": {
+          "ttft_median_ms": 1015.82,
+          "ttft_p95_ms": 1988.12,
+          "speedup_vs_full": 0.32,
+          "breakeven_queries": null
+        }
+      }
+    },
+    "Qwen3.5-9B-bf16": {
+      "median_doc_tokens": 15101,
+      "compile_page_median_ms": 1821.71,
+      "compile_hypic_median_ms": 1605.92,
+      "compile_linearkv_median_ms": 734.87,
+      "arms": {
+        "Full-Prefill": {
+          "ttft_median_ms": 468.5,
+          "ttft_p95_ms": 538.12,
+          "speedup_vs_full": 1.0,
+          "breakeven_queries": null
+        },
+        "Prefix-Only (d0)": {
+          "ttft_median_ms": 603.53,
+          "ttft_p95_ms": 780.53,
+          "speedup_vs_full": 0.78,
+          "breakeven_queries": null
+        },
+        "LinearKV + Seam (w=32)": {
+          "ttft_median_ms": 446.64,
+          "ttft_p95_ms": 546.11,
+          "speedup_vs_full": 1.05,
+          "breakeven_queries": 33.62
+        },
+        "HYPIC-LowRank16 (w=32)": {
+          "ttft_median_ms": 452.77,
+          "ttft_p95_ms": 556.49,
+          "speedup_vs_full": 1.03,
+          "breakeven_queries": 102.11
+        },
+        "QuerySelect-GDN (15%)": {
+          "ttft_median_ms": 664.17,
+          "ttft_p95_ms": 875.61,
+          "speedup_vs_full": 0.71,
+          "breakeven_queries": null
+        },
+        "QuerySelect-GDN (25%)": {
+          "ttft_median_ms": 948.48,
+          "ttft_p95_ms": 1456.72,
+          "speedup_vs_full": 0.49,
+          "breakeven_queries": null
+        }
+      }
+    }
+  },
+  "elapsed_sec": 1173.4
+}

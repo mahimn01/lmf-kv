@@ -728,3 +728,60 @@ def test_hybrid_engine_zero_unauthorized_lookups_version_purge_and_all_link_mode
     assert len(eng._tier2) == 0
     res_v2 = eng.query("bob", ["d2", "d1"], "?AfterUpdate", mode="full", max_tokens=4)
     assert res_v2.source == "tier1_linked"
+
+    # 8. Faithful HYPIC (dense & lowrank), LinearKV (zero & seam), causal splits, fixed_selected_pages, pre-tokenization
+    eng_hyp = LmfKvHybridEngine(
+        mini_model,
+        tok,
+        acl,
+        system_prefix="SYS:",
+        page_size=16,
+        boundary_tokens=4,
+        passage_tail_seam=4,
+        gdn_storage="lowrank_int8",
+        lowrank_r=4,
+        active_threshold=0.0,
+        enable_tier2=False,
+    )
+    eng_hyp.put_document("d1", txt1)
+    eng_hyp.put_document("d2", txt2)
+
+    out_hd = eng_hyp.query("alice", ["d1", "d2"], "?Q", mode="hypic_dense", max_tokens=2, return_logits=True)
+    out_hl = eng_hyp.query("alice", ["d1", "d2"], "?Q", mode="hypic_lowrank", max_tokens=2, return_logits=True)
+    out_lz = eng_hyp.query("alice", ["d1", "d2"], "?Q", mode="linearkv_zero", max_tokens=2, return_logits=True)
+    out_ls = eng_hyp.query("alice", ["d1", "d2"], "?Q", mode="linearkv_seam", max_tokens=2, return_logits=True)
+    out_cg = eng_hyp.query("alice", ["d1", "d2"], "?Q", mode="causal_reset_gdn", max_tokens=2, return_logits=True)
+    out_ca = eng_hyp.query("alice", ["d1", "d2"], "?Q", mode="causal_block_attn", max_tokens=2, return_logits=True)
+    out_fix = eng_hyp.query(
+        "alice",
+        ["d1", "d2"],
+        "?Q",
+        mode="full",
+        max_tokens=2,
+        fixed_selected_pages={(1, 0)},
+    )
+    assert out_hd.doc_tokens_recomputed == 4
+    assert out_hl.doc_tokens_recomputed == 4
+    assert out_lz.doc_tokens_recomputed == 0
+    assert out_ls.doc_tokens_recomputed == 4
+    assert out_cg.doc_tokens_recomputed == len(txt2)
+    assert out_ca.doc_tokens_recomputed == len(txt2)
+    assert out_fix.doc_tokens_recomputed == 16
+    assert eng_hyp.tier1_hypic_compressed_nbytes < eng_hyp.tier1_hypic_dense_nbytes
+    assert eng_hyp.tier1_linearkv_nbytes < eng_hyp.tier1_hypic_compressed_nbytes
+    assert eng_hyp.tier1_gdn_nbytes == eng_hyp.tier1_gdn_state_nbytes + eng_hyp.tier1_gdn_operator_nbytes
+    assert "d1" in base._doc_tokens and len(base._doc_tokens["d1"]) == len(txt1)
+
+
+def test_fp16_zero_row_quantization() -> None:
+    from lmf_kv.hybrid_ops import dequantize_int8_per_row, quantize_int8_per_row
+
+    # Zero rows must NEVER produce NaN under fp16 scale quantization
+    z = mx.zeros((2, 4, 16), dtype=mx.float32)
+    z = z.at[0, 1, 3].add(0.5)
+    q, sc = quantize_int8_per_row(z)
+    dq = dequantize_int8_per_row(q, sc)
+    mx.eval(q, sc, dq)
+    assert not bool(mx.any(mx.isnan(dq)).item())
+    assert float(mx.max(mx.abs(dq[0, 0])).item()) == 0.0
+    assert abs(float(dq[0, 1, 3].item()) - 0.5) < 0.02

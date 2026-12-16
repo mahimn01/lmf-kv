@@ -2,7 +2,10 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-TECTONIC="/Users/mahimn/Documents/Dev/lmf-clp/.venv/bin/tectonic"
+TECTONIC="${TECTONIC:-$(command -v tectonic || echo "${ROOT}/.venv/bin/tectonic")}"
+if [[ ! -x "${TECTONIC}" && -x "${ROOT}/../lmf-clp/.venv/bin/tectonic" ]]; then
+  TECTONIC="${ROOT}/../lmf-clp/.venv/bin/tectonic"
+fi
 
 if [[ ! -x "${TECTONIC}" ]]; then
   if command -v tectonic >/dev/null 2>&1; then
@@ -13,7 +16,8 @@ if [[ ! -x "${TECTONIC}" ]]; then
   fi
 fi
 
-"${ROOT}/.venv/bin/python" "${ROOT}/experiments/make_figures.py"
+"${ROOT}/.venv/bin/python" "${ROOT}/experiments/export_v2_macros.py"
+"${ROOT}/.venv/bin/python" "${ROOT}/experiments/make_v2_figures.py"
 
 cd "${ROOT}/paper"
 "${TECTONIC}" -X compile --only-cached main_preprint.tex

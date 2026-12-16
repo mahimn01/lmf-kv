@@ -39,6 +39,12 @@ LinkMode = Literal[
     "cacheblend",
     "cacheblend_no_gdn",
     "cacheblend_token",
+    "hypic_dense",
+    "hypic_lowrank",
+    "linearkv_zero",
+    "linearkv_seam",
+    "causal_reset_gdn",
+    "causal_block_attn",
 ]
 
 
@@ -186,6 +192,7 @@ class LmfKvHybridEngine:
         select_pages_per_doc: int = 2,
         refresh_ratio: float | None = None,
         boundary_tokens: int = 16,
+        passage_tail_seam: int | None = None,
         gdn_storage: GdnStorageMode = "dense",
         lowrank_r: int = 16,
         active_threshold: float = 0.01,
@@ -209,6 +216,7 @@ class LmfKvHybridEngine:
         self.select_pages_per_doc = select_pages_per_doc
         self.refresh_ratio = refresh_ratio
         self.boundary_tokens = boundary_tokens
+        self.passage_tail_seam = passage_tail_seam
         self.gdn_storage: GdnStorageMode = gdn_storage
         self.lowrank_r = lowrank_r
         self.active_threshold = active_threshold
@@ -309,6 +317,42 @@ class LmfKvHybridEngine:
     @property
     def tier1_gdn_nbytes(self) -> int:
         return sum(art.gdn_nbytes for art in self._tier1.values())
+
+    @property
+    def tier1_gdn_state_nbytes(self) -> int:
+        return sum(art.gdn_state_nbytes for art in self._tier1.values())
+
+    @property
+    def tier1_gdn_operator_nbytes(self) -> int:
+        return sum(art.gdn_operator_nbytes for art in self._tier1.values())
+
+    @property
+    def tier1_hypic_dense_state_nbytes(self) -> int:
+        return sum(art.passage_hypic_dense_state_nbytes for art in self._tier1.values())
+
+    @property
+    def tier1_hypic_dense_operator_nbytes(self) -> int:
+        return sum(art.passage_hypic_dense_operator_nbytes for art in self._tier1.values())
+
+    @property
+    def tier1_hypic_dense_nbytes(self) -> int:
+        return sum(art.passage_hypic_dense_nbytes for art in self._tier1.values())
+
+    @property
+    def tier1_hypic_compressed_state_nbytes(self) -> int:
+        return sum(art.passage_hypic_compressed_state_nbytes for art in self._tier1.values())
+
+    @property
+    def tier1_hypic_compressed_operator_nbytes(self) -> int:
+        return sum(art.passage_hypic_compressed_operator_nbytes for art in self._tier1.values())
+
+    @property
+    def tier1_hypic_compressed_nbytes(self) -> int:
+        return sum(art.passage_hypic_compressed_nbytes for art in self._tier1.values())
+
+    @property
+    def tier1_linearkv_nbytes(self) -> int:
+        return sum(art.passage_linearkv_nbytes for art in self._tier1.values())
 
     @property
     def tier2_nbytes(self) -> int:
@@ -536,6 +580,8 @@ class LmfKvHybridEngine:
 
                     cc[0] = conv_tail
                     cc[1] = s_after
+                    if hasattr(cc, "advance"):
+                        cc.advance(len(ptoks))
                     p_list.append(p_mat)
                     u_list.append(u_mat)
                     s_exit_list.append(s_after.astype(mx.float32))
@@ -652,6 +698,20 @@ class LmfKvHybridEngine:
         else:
             first_s = None
 
+        p_seam_w = 0
+        p_s_after_seam: mx.array | None = None
+        p_tail_P: mx.array | None = None
+        p_tail_U: mx.array | None = None
+        p_tail_comp: CompressedGdnPage | None = None
+        if self.passage_tail_seam is not None and total_doc > 0:
+            p_seam_w = min(int(self.passage_tail_seam), total_doc)
+            (
+                p_s_after_seam,
+                p_tail_P,
+                p_tail_U,
+                p_tail_comp,
+            ) = self._extract_passage_tail_operator(dtoks, p_seam_w)
+
         return CompiledDocumentArtifact(
             doc_id=doc.doc_id,
             version=doc.version,
@@ -663,7 +723,136 @@ class LmfKvHybridEngine:
             first_pos_values=first_v,
             first_pos_gdn_S=first_s,
             first_pos_conv=first_c,
+            passage_seam_w=p_seam_w,
+            passage_s_after_seam=p_s_after_seam,
+            passage_tail_P=p_tail_P,
+            passage_tail_U=p_tail_U,
+            passage_tail_compressed=p_tail_comp,
         )
+
+    def _extract_passage_tail_operator(
+        self, dtoks: tuple[int, ...], seam_w: int
+    ) -> tuple[mx.array, mx.array | None, mx.array | None, CompressedGdnPage | None]:
+        """Extract exact passage-level HYPIC tail operator ``(P_tail, U_tail)`` over ``[seam_w : L]``
+        and its single-state ``CompressedGdnPage`` compression (storing only ``U_tail`` + low-rank ``P_tail``).
+        """
+        total_doc = len(dtoks)
+        sys_len = len(self.sys_tokens)
+        c_t = _clone_cache_shallow(
+            self._sys_cache, total_alloc=sys_len + total_doc + 8
+        )
+        w = min(seam_w, total_doc)
+        if w > 0:
+            self._run_model_chunked(dtoks[:w], c_t)
+            mx.eval([c.state for c in c_t])
+        s_after_seam = mx.stack(
+            [c_t[i][1] for i in self.linear_indices], axis=0
+        ).astype(mx.float32)
+
+        if w >= total_doc:
+            mx.eval(s_after_seam)
+            return s_after_seam, None, None, None
+
+        p_acc: mx.array | None = None
+        u_acc: mx.array | None = None
+        step = max(self.page_size, 64)
+        for st in range(w, total_doc, step):
+            en = min(st + step, total_doc)
+            ptoks = dtoks[st:en]
+            h = self.text_model.embed_tokens(mx.array(ptoks)[None])
+            p_list: list[mx.array] = []
+            u_list: list[mx.array] = []
+            for idx, layer in enumerate(self.text_model.layers):
+                cc = c_t[idx]
+                if getattr(layer, "is_linear", False):
+                    la = layer.linear_attn
+                    normed = layer.input_layernorm(h)
+                    qkv, z, b_g, a_g = _extract_gdn_qkvzab(la, normed)
+                    conv_state = (
+                        mx.zeros(
+                            (1, la.conv_kernel_size - 1, la.conv_dim),
+                            dtype=normed.dtype,
+                        )
+                        if cc[0] is None
+                        else cc[0]
+                    )
+                    conv_in = mx.concatenate([conv_state, qkv], axis=1)
+                    conv_tail = mx.contiguous(
+                        conv_in[:, -(la.conv_kernel_size - 1) :, :]
+                    )
+                    conv_out = nn.silu(la.conv1d(conv_in))
+                    q, k, v = [
+                        t.reshape(1, len(ptoks), hh, dd)
+                        for t, hh, dd in zip(
+                            mx.split(conv_out, [la.key_dim, 2 * la.key_dim], -1),
+                            [la.num_k_heads, la.num_k_heads, la.num_v_heads],
+                            [la.head_k_dim, la.head_k_dim, la.head_v_dim],
+                        )
+                    ]
+                    q, k = normalize_qk(q, k, inv_scale=la.head_k_dim**-0.5, eps=1e-6)
+                    s_prev = (
+                        mx.zeros(
+                            (1, la.num_v_heads, la.head_v_dim, la.head_k_dim),
+                            dtype=mx.float32,
+                        )
+                        if cc[1] is None
+                        else cc[1].astype(mx.float32)
+                    )
+                    y_out, s_after = gated_delta_update(
+                        q, k, v, a_g, b_g, la.A_log, la.dt_bias, s_prev
+                    )
+                    eye = mx.broadcast_to(
+                        mx.eye(la.head_k_dim, dtype=mx.float32),
+                        (1, la.num_v_heads, la.head_k_dim, la.head_k_dim),
+                    )
+                    _, p_mat = gated_delta_update(
+                        q, k, mx.zeros_like(v), a_g, b_g, la.A_log, la.dt_bias, eye
+                    )
+                    u_mat = s_after.astype(mx.float32) - (
+                        s_prev @ p_mat.astype(mx.float32)
+                    )
+                    cc[0] = conv_tail
+                    cc[1] = s_after
+                    if hasattr(cc, "advance"):
+                        cc.advance(len(ptoks))
+                    p_list.append(p_mat.astype(mx.float32))
+                    u_list.append(u_mat.astype(mx.float32))
+                    if hasattr(la, "norm"):
+                        attn_o = la.out_proj(
+                            la.norm(y_out, z).reshape(1, len(ptoks), -1)
+                        )
+                    else:
+                        attn_o = la.out_proj(y_out.reshape(1, len(ptoks), -1))
+                    h = h + attn_o
+                    h = h + layer.mlp(layer.post_attention_layernorm(h))
+                else:
+                    h = layer(
+                        h,
+                        mask="causal" if len(ptoks) > 1 else None,
+                        cache=cc,
+                    )
+            p_chunk = mx.stack(p_list, axis=0)
+            u_chunk = mx.stack(u_list, axis=0)
+            if p_acc is None:
+                p_acc, u_acc = p_chunk, u_chunk
+            else:
+                assert u_acc is not None
+                p_acc = p_acc @ p_chunk
+                u_acc = (u_acc @ p_chunk) + u_chunk
+            mx.eval(p_acc, u_acc)
+
+        assert p_acc is not None and u_acc is not None
+        comp_tail = CompressedGdnPage.from_dense(
+            u_acc,
+            p_acc,
+            mode="lowrank_int8",
+            rank=self.lowrank_r,
+            active_threshold=self.active_threshold,
+        )
+        p_cast = p_acc.astype(self.operator_dtype)
+        u_cast = u_acc.astype(self.operator_dtype)
+        mx.eval(s_after_seam, p_cast, u_cast)
+        return s_after_seam, p_cast, u_cast, comp_tail
 
     def _select_from_page_scores(
         self,
@@ -1277,6 +1466,7 @@ class LmfKvHybridEngine:
         mode: LinkMode = "full",
         max_tokens: int = 128,
         return_logits: bool = False,
+        fixed_selected_pages: set[tuple[int, int]] | None = None,
     ) -> QueryOutcome:
         self.stats.total_queries += 1
         t_start = time.perf_counter()
@@ -1323,7 +1513,15 @@ class LmfKvHybridEngine:
             )
 
         if len(arts) > 1:
-            if mode == "zero":
+            if fixed_selected_pages is not None and mode in (
+                "full",
+                "no_gdn_prop",
+                "cacheblend",
+                "cacheblend_no_gdn",
+            ):
+                selected_set = set(fixed_selected_pages)
+                use_prop = mode in ("full", "cacheblend")
+            elif mode == "zero":
                 selected_set = set()
                 use_prop = True
             elif mode == "no_gdn_prop":
@@ -1346,9 +1544,17 @@ class LmfKvHybridEngine:
                     arts
                 )
                 use_prop = False
-            elif mode == "boundary":
+            elif mode in (
+                "boundary",
+                "hypic_dense",
+                "hypic_lowrank",
+                "linearkv_zero",
+                "linearkv_seam",
+                "causal_reset_gdn",
+                "causal_block_attn",
+            ):
                 selected_set = set()
-                use_prop = True
+                use_prop = mode not in ("linearkv_zero", "linearkv_seam")
             else:
                 raise ValueError(f"Unknown LinkMode: {mode!r}")
 
@@ -1403,10 +1609,97 @@ class LmfKvHybridEngine:
             conv_S = None
 
         if len(arts) > 1:
-            if mode == "boundary":
-                # Faithful EPIC / LegoLink (Hu et al., ICML 2025): refresh the leading
-                # boundary_tokens initial attention-sink tokens of each relocated chunk,
-                # fast-forward the remaining chunk KV, and transport pre-chunk GDN state once.
+            if mode in ("hypic_dense", "hypic_lowrank", "linearkv_zero", "linearkv_seam"):
+                # Faithful HYPIC (live seam [0:w] -> excluded tail operator [w:L] starting from S_live(w))
+                # and faithful LinearKV (single cached passage exit state, zero operator transport).
+                for d_idx in range(1, len(arts)):
+                    art = arts[d_idx]
+                    w = 0 if mode == "linearkv_zero" else min(
+                        art.passage_seam_w if (mode in ("hypic_dense", "hypic_lowrank") and art.passage_seam_w > 0) else self.boundary_tokens,
+                        art.num_tokens,
+                    )
+                    if w >= art.num_tokens:
+                        self._run_model_chunked(art.tokens, c_work)
+                        cur_pos += art.num_tokens
+                        recomputed += art.num_tokens
+                        if self.has_linear:
+                            gdn_S, conv_S = self._get_gdn_from_work_cache(c_work)
+                        continue
+                    if w > 0:
+                        self._run_model_chunked(art.tokens[:w], c_work)
+                        cur_pos += w
+                        recomputed += w
+                    if self.has_linear:
+                        s_live_w, _ = self._get_gdn_from_work_cache(c_work)
+                    else:
+                        s_live_w = None
+                    cur_pos = self._write_shifted_doc_slice_inplace(
+                        c_work, art, w, art.num_tokens, cur_pos
+                    )
+                    if self.has_linear:
+                        assert s_live_w is not None and art.first_pos_conv is not None
+                        if mode == "hypic_dense":
+                            if art.passage_tail_P is None or art.passage_tail_U is None:
+                                raise ValueError(
+                                    "hypic_dense requires engine initialized with passage_tail_seam >= 0"
+                                )
+                            gdn_S = (
+                                s_live_w @ art.passage_tail_P.astype(mx.float32)
+                            ) + art.passage_tail_U.astype(mx.float32)
+                        elif mode == "hypic_lowrank":
+                            if art.passage_tail_compressed is None:
+                                raise ValueError(
+                                    "hypic_lowrank requires engine initialized with passage_tail_seam >= 0"
+                                )
+                            gdn_S, _ = art.passage_tail_compressed.apply(
+                                s_live_w,
+                                mx.zeros_like(s_live_w),
+                                use_propagator=True,
+                            )
+                        else:  # linearkv_zero / linearkv_seam
+                            gdn_S = self._doc_terminal_gdn(art)
+                        conv_S = art.first_pos_conv
+                        self._set_gdn_on_work_cache(c_work, gdn_S, conv_S)
+            elif mode in ("causal_reset_gdn", "causal_block_attn"):
+                # Within-model causal attribution on Full-Prefill
+                sys_len_c = len(self.sys_tokens)
+                for d_idx in range(1, len(arts)):
+                    art = arts[d_idx]
+                    if mode == "causal_reset_gdn":
+                        if self.has_linear:
+                            assert self._sys_gdn_S is not None and self._sys_conv is not None
+                            gdn_S, conv_S = self._sys_gdn_S, self._sys_conv
+                            self._set_gdn_on_work_cache(c_work, gdn_S, conv_S)
+                        self._run_model_chunked(art.tokens, c_work)
+                        cur_pos += art.num_tokens
+                        recomputed += art.num_tokens
+                        if self.has_linear:
+                            gdn_S, conv_S = self._get_gdn_from_work_cache(c_work)
+                    else:  # causal_block_attn
+                        doc_start = cur_pos
+                        step = max(self.prefill_step_size, 64)
+                        for st in range(0, art.num_tokens, step):
+                            ch = art.tokens[st : st + step]
+                            ch_len = len(ch)
+                            total_k = cur_pos + ch_len
+                            q_pos = mx.arange(cur_pos, cur_pos + ch_len)[:, None]
+                            k_pos = mx.arange(0, total_k)[None, :]
+                            bool_mask = ((k_pos <= q_pos) & ((k_pos < sys_len_c) | (k_pos >= doc_start)))[
+                                None, None, :, :
+                            ]
+                            h = self.text_model.embed_tokens(mx.array(ch)[None])
+                            for idx, layer in enumerate(self.text_model.layers):
+                                if getattr(layer, "is_linear", False):
+                                    h = layer(h, mask=None, cache=c_work[idx])
+                                else:
+                                    h = layer(h, mask=bool_mask, cache=c_work[idx])
+                            cur_pos += ch_len
+                            recomputed += ch_len
+                        if self.has_linear:
+                            gdn_S, conv_S = self._get_gdn_from_work_cache(c_work)
+            elif mode == "boundary":
+                # EPIC-style leading boundary_tokens KV refresh (legacy per-page transport;
+                # use mode="hypic_dense"/"hypic_lowrank" for faithful excluded-seam HYPIC).
                 b_tok = self.boundary_tokens
                 for d_idx in range(1, len(arts)):
                     art = arts[d_idx]
@@ -1447,8 +1740,9 @@ class LmfKvHybridEngine:
                 for d_idx in range(1, len(arts)):
                     art = arts[d_idx]
                     pages = art.pages
-                    # Precompute compilation entry state S_tilde_{p-1} for every page in this document
+                    # Precompute compilation entry & exit states once (eliminates double int8 dequantization)
                     s_entry_list: list[mx.array] = []
+                    s_exit_deq_list: list[mx.array | None] = []
                     if self.has_linear:
                         assert self._sys_gdn_S is not None
                         s_acc_tilde = self._sys_gdn_S
@@ -1456,11 +1750,13 @@ class LmfKvHybridEngine:
                             s_entry_list.append(s_acc_tilde)
                             if page.compressed_gdn is not None:
                                 s_acc_tilde = page.compressed_gdn.dequant_s_exit()
+                                s_exit_deq_list.append(s_acc_tilde)
                             else:
                                 assert page.gdn_P is not None and page.gdn_U is not None
                                 s_acc_tilde = (
                                     s_acc_tilde @ page.gdn_P.astype(mx.float32)
                                 ) + page.gdn_U.astype(mx.float32)
+                                s_exit_deq_list.append(None)
 
                     p_ptr = 0
                     while p_ptr < len(pages):
@@ -1489,6 +1785,7 @@ class LmfKvHybridEngine:
                                         pages[p_ptr],
                                         s_entry_list[p_ptr],
                                         use_propagator=use_prop,
+                                        pre_dequant_s_tilde=s_exit_deq_list[p_ptr],
                                     )
                                 p_ptr += 1
                             tok_st = pages[st_p].doc_tok_start
@@ -1587,6 +1884,7 @@ class PrefixBaselineEngine:
         self.prefill_step_size = prefill_step_size
         self.stats = EngineStats()
         self._docs: dict[str, StoredDocument] = {}
+        self._doc_tokens: dict[str, tuple[int, ...]] = {}
         self.sys_tokens = tuple(
             self.tokenizer.encode(system_prefix, add_special_tokens=False)
         )
@@ -1610,6 +1908,10 @@ class PrefixBaselineEngine:
             doc_id=doc_id, version=version, text=text, sha256_hex=sha_hex
         )
         self._docs[doc_id] = doc
+        # Pre-tokenize documents on ingestion so PrefixBaselineEngine.query matches LmfKvHybridEngine.query timing
+        self._doc_tokens[doc_id] = tuple(
+            self.tokenizer.encode(text, add_special_tokens=False)
+        )
         return doc
 
     def _run_chunked(self, token_ids: Sequence[int], cache_obj: list[Any]) -> mx.array:
@@ -1674,7 +1976,8 @@ class PrefixBaselineEngine:
             raise
 
         doc_tok_lists = [
-            self.tokenizer.encode(self._docs[did].text, add_special_tokens=False)
+            self._doc_tokens.get(did)
+            or tuple(self.tokenizer.encode(self._docs[did].text, add_special_tokens=False))
             for did in doc_ids
         ]
         q_toks = self.tokenizer.encode(query_suffix, add_special_tokens=False)

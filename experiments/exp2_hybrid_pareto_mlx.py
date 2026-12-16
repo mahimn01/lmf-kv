@@ -35,7 +35,7 @@ from typing import Any
 
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 
-LMF_CLP_SRC = Path("/Users/mahimn/Documents/Dev/lmf-clp/src")
+LMF_CLP_SRC = Path(os.environ.get("LMF_CLP_SRC", str(Path(__file__).resolve().parents[2] / "lmf-clp" / "src")))
 if LMF_CLP_SRC.exists() and str(LMF_CLP_SRC) not in sys.path:
     sys.path.insert(0, str(LMF_CLP_SRC))
 

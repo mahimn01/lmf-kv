@@ -69,8 +69,10 @@ def quantize_int8_per_row(x: mx.array) -> tuple[mx.array, mx.array]:
     """Symmetric per-row int8 quantization returning ``(q_int8, scale_fp16)``."""
     xf = x.astype(mx.float32)
     amax = mx.max(mx.abs(xf), axis=-1, keepdims=True)
-    scale = mx.maximum(amax / 127.0, 1e-8).astype(mx.float16)
-    q = mx.clip(mx.round(xf / scale.astype(mx.float32)), -127.0, 127.0).astype(mx.int8)
+    # Floor at 1e-4 (> float16 smallest normal 6.1e-5) so scale never underflows to 0.0 in fp16!
+    scale = mx.maximum(amax / 127.0, 1e-4).astype(mx.float16)
+    q_raw = mx.clip(mx.round(xf / scale.astype(mx.float32)), -127.0, 127.0).astype(mx.int8)
+    q = mx.where(amax > 0.0, q_raw, mx.zeros_like(q_raw))
     return q, scale
 
 
@@ -104,8 +106,12 @@ class CompressedGdnPage:
     r_scale: mx.array | None = None  # [K_act, r, 1] float16
 
     @property
-    def nbytes(self) -> int:
-        total = int(self.s_exit_q.nbytes + self.s_exit_scale.nbytes + self.gamma.nbytes)
+    def state_nbytes(self) -> int:
+        return int(self.s_exit_q.nbytes + self.s_exit_scale.nbytes)
+
+    @property
+    def operator_nbytes(self) -> int:
+        total = int(self.gamma.nbytes)
         if self.act_idx is not None:
             assert (
                 self.l_q is not None
@@ -121,6 +127,10 @@ class CompressedGdnPage:
                 + self.r_scale.nbytes
             )
         return total
+
+    @property
+    def nbytes(self) -> int:
+        return self.state_nbytes + self.operator_nbytes
 
     def dequant_s_exit(self, n_layers: int | None = None) -> mx.array:
         if n_layers is not None:
@@ -237,11 +247,20 @@ class CompressedGdnPage:
         *,
         use_propagator: bool = True,
         n_layers: int | None = None,
+        pre_dequant_s_tilde: mx.array | None = None,
     ) -> tuple[mx.array, mx.array]:
         """Advance ``state_stack`` and return ``(new_state, dequantized_s_tilde)`` in one pass."""
         import bisect
 
-        s_tilde = self.dequant_s_exit(n_layers=n_layers)
+        s_tilde = (
+            pre_dequant_s_tilde[:n_layers]
+            if (pre_dequant_s_tilde is not None and n_layers is not None)
+            else (
+                pre_dequant_s_tilde
+                if pre_dequant_s_tilde is not None
+                else self.dequant_s_exit(n_layers=n_layers)
+            )
+        )
         if not use_propagator:
             return s_tilde, s_tilde
 
@@ -309,13 +328,22 @@ class CompiledHybridPage:
         return int(self.keys.nbytes + self.values.nbytes)
 
     @property
-    def gdn_nbytes(self) -> int:
+    def gdn_state_nbytes(self) -> int:
         conv_b = int(self.conv_tail.nbytes) if self.conv_tail is not None else 0
         if self.compressed_gdn is not None:
-            return self.compressed_gdn.nbytes + conv_b
-        p_b = int(self.gdn_P.nbytes) if self.gdn_P is not None else 0
+            return self.compressed_gdn.state_nbytes + conv_b
         u_b = int(self.gdn_U.nbytes) if self.gdn_U is not None else 0
-        return p_b + u_b + conv_b
+        return u_b + conv_b
+
+    @property
+    def gdn_operator_nbytes(self) -> int:
+        if self.compressed_gdn is not None:
+            return self.compressed_gdn.operator_nbytes
+        return int(self.gdn_P.nbytes) if self.gdn_P is not None else 0
+
+    @property
+    def gdn_nbytes(self) -> int:
+        return self.gdn_state_nbytes + self.gdn_operator_nbytes
 
     @property
     def nbytes(self) -> int:
@@ -336,6 +364,12 @@ class CompiledDocumentArtifact:
     first_pos_values: mx.array  # [L_attn, 1, H_kv, L_doc, D_head]
     first_pos_gdn_S: mx.array | None = None  # [L_lin, 1, H_v, D_v, D_k]
     first_pos_conv: mx.array | None = None  # [L_lin, 1, kernel - 1, conv_dim]
+    # Optional per-passage HYPIC tail operators (compiled over tokens [seam_w : L_doc] ONLY)
+    passage_seam_w: int = 0
+    passage_s_after_seam: mx.array | None = None
+    passage_tail_P: mx.array | None = None
+    passage_tail_U: mx.array | None = None
+    passage_tail_compressed: CompressedGdnPage | None = None
 
     @property
     def num_tokens(self) -> int:
@@ -346,15 +380,58 @@ class CompiledDocumentArtifact:
         return int(self.first_pos_keys.nbytes + self.first_pos_values.nbytes)
 
     @property
+    def gdn_state_nbytes(self) -> int:
+        return sum(p.gdn_state_nbytes for p in self.pages)
+
+    @property
+    def gdn_operator_nbytes(self) -> int:
+        return sum(p.gdn_operator_nbytes for p in self.pages)
+
+    @property
     def gdn_nbytes(self) -> int:
-        page_gdn = sum(p.gdn_nbytes for p in self.pages)
-        # In compressed mode, first_pos_gdn_S is reconstructed from pages[-1].compressed_gdn!
+        # Consistent per-page accounting (first_pos_gdn_S is an in-memory cache of the final page exit state)
+        return self.gdn_state_nbytes + self.gdn_operator_nbytes
+
+    @property
+    def passage_hypic_dense_state_nbytes(self) -> int:
+        u_b = int(self.passage_tail_U.nbytes) if self.passage_tail_U is not None else 0
+        c_b = int(self.first_pos_conv.nbytes) if self.first_pos_conv is not None else 0
+        return u_b + c_b
+
+    @property
+    def passage_hypic_dense_operator_nbytes(self) -> int:
+        return int(self.passage_tail_P.nbytes) if self.passage_tail_P is not None else 0
+
+    @property
+    def passage_hypic_dense_nbytes(self) -> int:
+        return self.passage_hypic_dense_state_nbytes + self.passage_hypic_dense_operator_nbytes
+
+    @property
+    def passage_hypic_compressed_state_nbytes(self) -> int:
+        c_b = int(self.first_pos_conv.nbytes) if self.first_pos_conv is not None else 0
+        if self.passage_tail_compressed is not None:
+            return self.passage_tail_compressed.state_nbytes + c_b
+        return c_b
+
+    @property
+    def passage_hypic_compressed_operator_nbytes(self) -> int:
+        if self.passage_tail_compressed is not None:
+            return self.passage_tail_compressed.operator_nbytes
+        return 0
+
+    @property
+    def passage_hypic_compressed_nbytes(self) -> int:
+        return self.passage_hypic_compressed_state_nbytes + self.passage_hypic_compressed_operator_nbytes
+
+    @property
+    def passage_linearkv_nbytes(self) -> int:
+        c_b = int(self.first_pos_conv.nbytes) if self.first_pos_conv is not None else 0
+        if self.passage_tail_compressed is not None:
+            return self.passage_tail_compressed.state_nbytes + c_b
         if self.pages and self.pages[-1].compressed_gdn is not None:
-            return page_gdn
-        term_s = (
-            int(self.first_pos_gdn_S.nbytes) if self.first_pos_gdn_S is not None else 0
-        )
-        return page_gdn + term_s
+            return self.pages[-1].compressed_gdn.state_nbytes + c_b
+        s_b = int(self.first_pos_gdn_S.nbytes) if self.first_pos_gdn_S is not None else 0
+        return s_b + c_b
 
     @property
     def nbytes(self) -> int:
@@ -387,6 +464,7 @@ def advance_page_gdn(
     *,
     use_propagator: bool = True,
     n_layers: int | None = None,
+    pre_dequant_s_tilde: mx.array | None = None,
 ) -> tuple[mx.array, mx.array]:
     """Advance ``state_stack`` across ``page`` using either compressed or dense storage.
 
@@ -398,6 +476,7 @@ def advance_page_gdn(
             s_prev_tilde,
             use_propagator=use_propagator,
             n_layers=n_layers,
+            pre_dequant_s_tilde=pre_dequant_s_tilde,
         )
 
     assert page.gdn_P is not None and page.gdn_U is not None
