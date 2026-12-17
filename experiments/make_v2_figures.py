@@ -1,7 +1,7 @@
 """Generate publication-grade vector figures for LMF-KV v2 (unquantized bfloat16 H100/H200).
 
 Uses TrueType fonts exclusively (pdf.fonttype = 42, zero Type-3 fonts), 1:1 width sizing
-against workshop_2027.sty (6.5 in), and blank PDF metadata.
+against iclr2027_conference.sty (5.5 in), plain-English labels, and blank PDF metadata.
 """
 
 from __future__ import annotations
@@ -23,12 +23,12 @@ def _configure_style() -> None:
     plt.rcParams.update(
         {
             "font.family": "DejaVu Sans",
-            "font.size": 8.6,
-            "axes.titlesize": 9.2,
-            "axes.labelsize": 8.6,
-            "xtick.labelsize": 8.2,
-            "ytick.labelsize": 8.2,
-            "legend.fontsize": 7.9,
+            "font.size": 8.2,
+            "axes.titlesize": 8.6,
+            "axes.labelsize": 8.2,
+            "xtick.labelsize": 7.6,
+            "ytick.labelsize": 7.6,
+            "legend.fontsize": 7.3,
             "pdf.fonttype": 42,
             "ps.fonttype": 42,
             "axes.spines.top": False,
@@ -39,9 +39,8 @@ def _configure_style() -> None:
 
 def make_fig1(exp1: dict[str, Any], out_pdf: Path) -> None:
     """Fig 1: (a) Cache-substitution diagnostics (N=50/split); (b) 768-head active fraction (200 2Wiki passages)."""
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(6.5, 2.95), dpi=300, gridspec_kw={"width_ratios": [1.14, 1.0]})
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(5.5, 2.35), dpi=300, gridspec_kw={"width_ratios": [1.14, 1.0]})
 
-    # Panel (a): Cache-substitution diagnostics (N=50 x 3 datasets x 2 models)
     groups = [
         ("4B\nHot", "Qwen3.5-4B-bf16", "hotpotqa"),
         ("4B\n2Wiki", "Qwen3.5-4B-bf16", "2wikimqa"),
@@ -54,9 +53,9 @@ def make_fig1(exp1: dict[str, Any], out_pdf: Path) -> None:
     w = 0.26
 
     arms = [
-        ("Full-Prefill", "Full-Prefill", "#2c3e50"),
-        ("Causal-ResetGDN-Only", "ResetGDN (seq. attn)", "#d35400"),
-        ("Causal-BlockAttn-Only", "IsolatedKV-Splice", "#2471a3"),
+        ("Full-Prefill", "Full prefill", "#2c3e50"),
+        ("Causal-ResetGDN-Only", "Recurrent reset", "#d35400"),
+        ("Causal-BlockAttn-Only", "Isolated KV", "#2471a3"),
     ]
     for idx, (ak, lbl, col) in enumerate(arms):
         vals, lo_e, hi_e = [], [], []
@@ -74,47 +73,46 @@ def make_fig1(exp1: dict[str, Any], out_pdf: Path) -> None:
             color=col,
             label=lbl,
             yerr=[lo_e, hi_e],
-            capsize=2.0,
-            error_kw={"elinewidth": 0.85, "ecolor": "#333333"},
+            capsize=1.8,
+            error_kw={"elinewidth": 0.8, "ecolor": "#333333"},
         )
     ax1.axvline(2.5, color="#888888", linestyle=":", linewidth=0.9, alpha=0.8)
     ax1.set_xticks(x)
-    ax1.set_xticklabels([g[0] for g in groups], fontsize=8.0)
+    ax1.set_xticklabels([g[0] for g in groups], fontsize=7.2)
     ax1.set_ylabel("QA F1 (%) ± 95% CI")
-    ax1.set_title("(a) Cache-Substitution Diagnostics (N=50)")
+    ax1.set_title("(a) Cache Diagnostics (N=50)")
     ax1.set_ylim(0, 108)
     ax1.set_yticks([0, 20, 40, 60, 80, 100])
     ax1.grid(True, axis="y", linestyle="--", alpha=0.25)
-    ax1.legend(loc="upper center", ncol=1, frameon=True, framealpha=0.95, fontsize=7.8, borderpad=0.22, labelspacing=0.18, bbox_to_anchor=(0.57, 1.00))
+    ax1.legend(loc="upper center", ncol=1, frameon=True, framealpha=0.95, fontsize=6.9, borderpad=0.2, labelspacing=0.16, bbox_to_anchor=(0.56, 1.00))
 
-    # Panel (b): Per-layer active-head fraction across 24 GDN layers (200 2Wiki passages)
     lin_layers = np.arange(1, 25)
     sp4 = exp1["models"]["Qwen3.5-4B-bf16"]["spectrum_200_passages"]
     sp9 = exp1["models"]["Qwen3.5-9B-bf16"]["spectrum_200_passages"]
     ax2.plot(
         lin_layers,
         [100.0 * v for v in sp4["page_256"]["per_layer_active_frac_ge_1e-2"]],
-        color="#2980b9", linestyle="-", marker="o", markersize=2.8, linewidth=1.35, label="4B Page",
+        color="#2980b9", linestyle="-", marker="o", markersize=2.5, linewidth=1.25, label="4B Page",
     )
     ax2.plot(
         lin_layers,
         [100.0 * v for v in sp9["page_256"]["per_layer_active_frac_ge_1e-2"]],
-        color="#154360", linestyle="--", marker="s", markersize=2.6, linewidth=1.35, label="9B Page",
+        color="#154360", linestyle="--", marker="s", markersize=2.3, linewidth=1.25, label="9B Page",
     )
     ax2.plot(
         lin_layers,
         [100.0 * v for v in sp4["passage_tail_w8"]["per_layer_active_frac_ge_1e-2"]],
-        color="#e67e22", linestyle="-", marker="^", markersize=2.8, linewidth=1.35, label="4B Tail",
+        color="#e67e22", linestyle="-", marker="^", markersize=2.5, linewidth=1.25, label="4B Tail",
     )
     ax2.plot(
         lin_layers,
         [100.0 * v for v in sp9["passage_tail_w8"]["per_layer_active_frac_ge_1e-2"]],
-        color="#935116", linestyle=":", marker="v", markersize=2.6, linewidth=1.45, label="9B Tail",
+        color="#935116", linestyle=":", marker="v", markersize=2.3, linewidth=1.35, label="9B Tail",
     )
     ax2.axhline(50.0, color="#666666", linestyle=":", linewidth=0.9, alpha=0.8)
     ax2.text(
-        1.2, 4.5, "50.1–56.4% < 0.01 (res. skipped;\nfp16 gamma kept; 200 2Wiki)",
-        fontsize=7.6, bbox={"boxstyle": "round,pad=0.22", "facecolor": "#f8f9f9", "edgecolor": "#cccccc", "alpha": 0.95},
+        1.2, 4.5, "50.1–56.4% < 0.01\n(scalar kept; 200 2Wiki)",
+        fontsize=6.8, bbox={"boxstyle": "round,pad=0.2", "facecolor": "#f8f9f9", "edgecolor": "#cccccc", "alpha": 0.95},
     )
     ax2.set_xlabel("GDN layer index (1..24)")
     ax2.set_ylabel("Active heads ≥ 0.01 RMS (%)")
@@ -123,36 +121,35 @@ def make_fig1(exp1: dict[str, Any], out_pdf: Path) -> None:
     ax2.set_ylim(0, 108)
     ax2.set_yticks([0, 20, 40, 60, 80, 100])
     ax2.grid(True, linestyle="--", alpha=0.25)
-    ax2.legend(loc="upper right", ncol=2, frameon=True, framealpha=0.95, fontsize=7.6, columnspacing=0.5, handlelength=1.4, borderpad=0.2)
+    ax2.legend(loc="upper right", ncol=2, frameon=True, framealpha=0.95, fontsize=6.7, columnspacing=0.45, handlelength=1.3, borderpad=0.18)
 
-    fig.tight_layout(w_pad=1.0)
+    fig.tight_layout(w_pad=0.85)
     fig.savefig(out_pdf, bbox_inches="tight", metadata=BLANK_META)
     plt.close(fig)
 
 
 def make_fig2(exp1: dict[str, Any], exp2: dict[str, Any], geom: dict[str, Any], out_pdf: Path) -> None:
-    """Fig 2: (a) Mode-by-mode 11-config Exp1 compression dot plot (zero overlap); (b) 9B logical storage ledger."""
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(6.7, 3.15), dpi=300, gridspec_kw={"width_ratios": [1.05, 1.08]})
+    """Fig 2: (a) Mode-by-mode 11-config compression dot plot (zero overlap); (b) 9B logical storage ledger."""
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(5.5, 2.75), dpi=300, gridspec_kw={"width_ratios": [1.05, 1.05]})
 
-    # Panel (a): Mode-by-mode dot plot across all 11 source-compatible Exp1 modes (4B and 9B offset vertically -> 0 collisions)
     by4 = {r["config"]: r for r in exp1["models"]["Qwen3.5-4B-bf16"]["fixed_selection_compression"]}
     by9 = {r["config"]: r for r in exp1["models"]["Qwen3.5-9B-bf16"]["fixed_selection_compression"]}
     mode_specs = [
-        ("page256_dense_bf16", "Pg Dense"),
-        ("page256_lowrank32_int8", "Pg LR32"),
-        ("page256_lowrank16_int8", "Pg LR16"),
-        ("page256_lowrank8_int8", "Pg LR8"),
-        ("page256_lowrank4_int8", "Pg LR4"),
-        ("page256_scalar_int8", "Pg Scalar"),
-        ("page256_nogdn_prop", "Pg NoGDN"),
-        ("passage_hypic_dense_w8", "Tail Dense"),
-        ("passage_hypic_lr32_w8", "Tail LR32"),
-        ("passage_hypic_lr16_w8", "Tail LR16"),
-        ("passage_hypic_lr8_w8", "Tail LR8"),
+        ("page256_dense_bf16", "Page dense"),
+        ("page256_lowrank32_int8", "Page rank-32"),
+        ("page256_lowrank16_int8", "Page rank-16"),
+        ("page256_lowrank8_int8", "Page rank-8"),
+        ("page256_lowrank4_int8", "Page rank-4"),
+        ("page256_scalar_int8", "Page scalar"),
+        ("page256_nogdn_prop", "Page P=0"),
+        ("passage_hypic_dense_w8", "Tail dense"),
+        ("passage_hypic_lr32_w8", "Tail rank-32"),
+        ("passage_hypic_lr16_w8", "Tail rank-16"),
+        ("passage_hypic_lr8_w8", "Tail rank-8"),
     ]
     n_m = len(mode_specs)
-    ys = np.arange(n_m)[::-1]  # top-to-bottom order
-    y_off = 0.21  # guarantees >6 pt vertical separation between 4B and 9B markers on every row
+    ys = np.arange(n_m)[::-1]
+    y_off = 0.21
 
     y_labels: list[str] = []
     for idx, (cfg, short_lbl) in enumerate(mode_specs):
@@ -165,51 +162,47 @@ def make_fig2(exp1: dict[str, Any], exp2: dict[str, Any], geom: dict[str, Any], 
         s9 = f"{m9 + 1e-9:.1f}"
         mib_str = s4 if s4 == s9 else f"{s4}/{s9}"
         y_labels.append(f"{short_lbl} ({mib_str})")
-        # Subtle lollipop stem from 0 to marker for instant readability
-        ax1.hlines(yi + y_off, 0.0, k4, color="#85c1e9", linewidth=0.85, zorder=2)
-        ax1.hlines(yi - y_off, 0.0, k9, color="#7fb3d5", linewidth=0.85, zorder=2)
+        ax1.hlines(yi + y_off, 0.0, k4, color="#85c1e9", linewidth=0.8, zorder=2)
+        ax1.hlines(yi - y_off, 0.0, k9, color="#7fb3d5", linewidth=0.8, zorder=2)
         ax1.scatter(
             [k4], [yi + y_off],
-            color="#2980b9", marker="o", s=24, zorder=4,
-            label="4B (vs own dense)" if idx == 0 else None,
+            color="#2980b9", marker="o", s=20, zorder=4,
+            label="4B (vs dense)" if idx == 0 else None,
         )
         ax1.scatter(
             [k9], [yi - y_off],
-            color="#154360", marker="s", s=22, zorder=4,
-            label="9B (vs own dense)" if idx == 0 else None,
+            color="#154360", marker="s", s=18, zorder=4,
+            label="9B (vs dense)" if idx == 0 else None,
         )
 
-    # Divider between 7 Page modes (top) and 4 Tail modes (bottom); labels placed in open right-hand whitespace
     ax1.axhline(3.5, color="#7f8c8d", linestyle="--", linewidth=0.9, alpha=0.8)
-    ax1.text(0.355, 10.15, "Page (vs Pg-D)", ha="right", va="center", fontsize=6.8, color="#566573", style="italic")
-    ax1.text(0.355, 3.15, "Tail w=8 (vs T-D)", ha="right", va="top", fontsize=6.8, color="#145a32", style="italic")
+    ax1.text(0.355, 10.15, "256-tok pages", ha="right", va="center", fontsize=6.5, color="#566573", style="italic")
+    ax1.text(0.355, 3.15, "Passage tails", ha="right", va="top", fontsize=6.5, color="#145a32", style="italic")
 
     ax1.set_yticks(ys)
-    ax1.set_yticklabels(y_labels, fontsize=6.8)
+    ax1.set_yticklabels(y_labels, fontsize=6.4)
     ax1.set_xlabel("Mean KL vs. own dense ref (nats)")
-    ax1.set_title("(a) Compression Sweep (All 11 Valid Modes)")
+    ax1.set_title("(a) Compression Sweep (11 Modes)")
     ax1.set_xlim(-0.014, 0.365)
     ax1.set_ylim(-0.6, n_m - 0.35)
     ax1.grid(True, axis="x", linestyle="--", alpha=0.25)
-    ax1.legend(loc="lower right", frameon=True, framealpha=0.95, fontsize=6.8, borderpad=0.22, handletextpad=0.25)
+    ax1.legend(loc="lower right", frameon=True, framealpha=0.95, fontsize=6.4, borderpad=0.2, handletextpad=0.2)
 
-    # Panel (b): Complete storage ledger on 9B showing exact U vs Conv vs P vs arbitrary-order S
     e1g = geom["exp1_2wiki_n40"]
     sp9 = geom["exp2_splits"]["Qwen3.5"]
     hp9 = exp2["models"]["Qwen3.5-9B-bf16"]["datasets"]["hotpotqa"]["arms"]["HYPIC-LowRank16 (w=32)"]
     tw9 = exp2["models"]["Qwen3.5-9B-bf16"]["datasets"]["2wikimqa"]["arms"]["HYPIC-LowRank16 (w=32)"]
-    # Exact U and Conv1d from passage counts (>32 tok for U_tail; all passages for exit_conv)
     tw_u = sp9["2wikimqa"]["n_passages_gt_32"] * 12.1875 * 1000.0 / sp9["2wikimqa"]["total_doc_tokens"]
     tw_c = sp9["2wikimqa"]["n_passages"] * 1.5 * 1000.0 / sp9["2wikimqa"]["total_doc_tokens"]
     hp_u = sp9["hotpotqa"]["n_passages_gt_32"] * 12.1875 * 1000.0 / sp9["hotpotqa"]["total_doc_tokens"]
     hp_c = sp9["hotpotqa"]["n_passages"] * 1.5 * 1000.0 / sp9["hotpotqa"]["total_doc_tokens"]
 
     bars = [
-        ("Exp1\nPg-LR16", e1g["page_u_int8_mib_per_1k"], e1g["page_conv_mib_per_1k"], by9["page256_lowrank16_int8"]["gdn_operator_mib_per_1k"], 0.0),
-        ("Exp2 2W\nActive", tw_u, tw_c, tw9["gdn_operator_mib_per_1k"], 0.0),
-        ("Exp2 2W\n+Arb S", tw_u, tw_c, tw9["gdn_operator_mib_per_1k"], sp9["2wikimqa"]["arbitrary_all_s_mib_per_1k"]),
-        ("Exp2 Hot\nActive", hp_u, hp_c, hp9["gdn_operator_mib_per_1k"], 0.0),
-        ("Exp2 Hot\n+Arb S", hp_u, hp_c, hp9["gdn_operator_mib_per_1k"], sp9["hotpotqa"]["arbitrary_all_s_mib_per_1k"]),
+        ("Page\nRank-16", e1g["page_u_int8_mib_per_1k"], e1g["page_conv_mib_per_1k"], by9["page256_lowrank16_int8"]["gdn_operator_mib_per_1k"], 0.0),
+        ("2Wiki\nActive", tw_u, tw_c, tw9["gdn_operator_mib_per_1k"], 0.0),
+        ("2Wiki\n+Exits", tw_u, tw_c, tw9["gdn_operator_mib_per_1k"], sp9["2wikimqa"]["arbitrary_all_s_mib_per_1k"]),
+        ("Hotpot\nActive", hp_u, hp_c, hp9["gdn_operator_mib_per_1k"], 0.0),
+        ("Hotpot\n+Exits", hp_u, hp_c, hp9["gdn_operator_mib_per_1k"], sp9["hotpotqa"]["arbitrary_all_s_mib_per_1k"]),
     ]
     xb = np.arange(len(bars))
     u_v = np.array([b[1] for b in bars])
@@ -219,49 +212,50 @@ def make_fig2(exp1: dict[str, Any], exp2: dict[str, Any], geom: dict[str, Any], 
     ax2.bar(xb, u_v, width=0.56, color="#2980b9", label="Additive U (int8)")
     ax2.bar(xb, c_v, bottom=u_v, width=0.56, color="#85c1e9", label="Conv1d (bf16)")
     ax2.bar(xb, p_v, bottom=u_v + c_v, width=0.56, color="#e67e22", label="Propagator P")
-    ax2.bar(xb, s_v, bottom=u_v + c_v + p_v, width=0.56, color="#c0392b", hatch="//", edgecolor="#78281f", linewidth=0.5, label="Arb.-order S (bf16)")
-    ax2.axhline(31.25, color="#2c3e50", linestyle=":", linewidth=1.2, label="Attn KV ref (31.25)")
+    ax2.bar(xb, s_v, bottom=u_v + c_v + p_v, width=0.56, color="#c0392b", hatch="//", edgecolor="#78281f", linewidth=0.5, label="All exits S (bf16)")
+    ax2.axhline(31.25, color="#2c3e50", linestyle=":", linewidth=1.15, label="Attn KV (31.25)")
     for i, tot in enumerate(u_v + c_v + p_v + s_v):
-        y_off = 0.9 if i == 4 else 1.8
-        ax2.text(i, tot + y_off, f"{tot:.1f}", ha="center", va="bottom", fontsize=7.6, fontweight="bold")
+        y_off_txt = 0.8 if i == 4 else 1.8
+        ax2.text(
+            i, tot + y_off_txt, f"{tot:.1f}", ha="center", va="bottom",
+            fontsize=6.9, fontweight="bold", zorder=6,
+            bbox=dict(facecolor="white", edgecolor="none", pad=0.4, alpha=0.92),
+        )
     ax2.set_xticks(xb)
-    ax2.set_xticklabels([b[0] for b in bars], fontsize=6.8)
+    ax2.set_xticklabels([b[0] for b in bars], fontsize=6.5)
     ax2.set_ylabel("GDN storage (MiB / 1k tok)")
     ax2.set_title("(b) 9B Storage Ledger (U vs. P vs. S)")
-    ax2.set_ylim(0, 108)
+    ax2.set_ylim(0, 112)
     ax2.grid(True, axis="y", linestyle="--", alpha=0.25)
-    ax2.legend(loc="upper right", ncol=2, frameon=True, framealpha=0.95, fontsize=6.6, borderpad=0.2, labelspacing=0.15, columnspacing=0.4, handletextpad=0.28)
+    ax2.legend(loc="upper right", ncol=2, frameon=True, framealpha=0.95, fontsize=6.0, borderpad=0.18, labelspacing=0.14, columnspacing=0.35, handletextpad=0.22)
 
-    fig.tight_layout(w_pad=1.2)
+    fig.tight_layout(w_pad=0.9)
     fig.savefig(out_pdf, bbox_inches="tight", metadata=BLANK_META)
     plt.close(fig)
 
 
-def make_fig3(exp2: dict[str, Any], exp3: dict[str, Any] | None, res_dir: Path, out_pdf: Path) -> None:
-    """Fig 3: End-to-end bf16 LongBench F1 + matched N=25 eager H100 TTFT scatter (no connecting lines)."""
+def make_fig3(exp2: dict[str, Any], out_pdf: Path) -> None:
+    """Fig 3: 1x3 end-to-end bf16 LongBench F1 bars across 4B hybrid, 9B hybrid, and 4B Transformer."""
     models = exp2.get("models", {})
     if not models:
         return
-    has_exp3 = exp3 is not None and bool(exp3.get("models"))
-    fig, axes = plt.subplots(2, 2, figsize=(6.5, 4.85), dpi=300)
-
+    fig, axes = plt.subplots(1, 3, figsize=(5.5, 2.25), dpi=300, sharey=True)
     ds_list = [("hotpotqa", "Hotpot"), ("2wikimqa", "2Wiki"), ("musique", "MuSiQue")]
 
-    # Panels (a) & (b): Qwen3.5-4B and Qwen3.5-9B across datasets
     hybrid_arms = [
-        ("Full-Prefill", "Full-Prefill", "#2c3e50"),
-        ("LinearKV + Seam (w=32)", "Exit-Overw. (w=32)", "#7f8c8d"),
-        ("HYPIC-Dense (w=32)", "HYPIC-Dense", "#d35400"),
-        ("HYPIC-LowRank16 (w=32)", "HYPIC-LR16", "#f39c12"),
-        ("CacheBlend-style GDN (15%)", "EntryProbe (15%)", "#8e44ad"),
-        ("QuerySelect-GDN (15%)", "QuerySelect (15%)", "#2471a3"),
-        ("QuerySelect-GDN (25%)", "QuerySelect (25%)", "#1e8449"),
+        ("Full-Prefill", "Full prefill", "#2c3e50"),
+        ("LinearKV + Seam (w=32)", "Overwrite", "#7f8c8d"),
+        ("HYPIC-Dense (w=32)", "Dense transp.", "#d35400"),
+        ("HYPIC-LowRank16 (w=32)", "Low-rank", "#f39c12"),
+        ("CacheBlend-style GDN (15%)", "Entry-probe 15%", "#8e44ad"),
+        ("QuerySelect-GDN (15%)", "Page refr. 15%", "#2471a3"),
+        ("QuerySelect-GDN (25%)", "Page refr. 25%", "#1e8449"),
     ]
     for p_idx, (m_lbl, title) in enumerate((
-        ("Qwen3.5-4B-bf16", "(a) Qwen3.5-4B — LongBench F1"),
-        ("Qwen3.5-9B-bf16", "(b) Qwen3.5-9B — LongBench F1"),
+        ("Qwen3.5-4B-bf16", "(a) Qwen3.5-4B Hybrid"),
+        ("Qwen3.5-9B-bf16", "(b) Qwen3.5-9B Hybrid"),
     )):
-        ax = axes[0, p_idx]
+        ax = axes[p_idx]
         mv = models.get(m_lbl, {}).get("datasets", {})
         x = np.arange(len(ds_list))
         n_a = len(hybrid_arms)
@@ -270,23 +264,21 @@ def make_fig3(exp2: dict[str, Any], exp3: dict[str, Any] | None, res_dir: Path, 
             vals = [mv[dk]["arms"][ak]["f1_mean"] for dk, _ in ds_list]
             ax.bar(x + (a_i - (n_a - 1) / 2.0) * w, vals, width=w, color=col, label=albl if p_idx == 0 else None)
         ax.set_xticks(x)
-        ax.set_xticklabels([dl for _, dl in ds_list], fontsize=8.2)
-        ax.set_ylabel("QA F1 (%)")
-        ax.set_title(title)
-        ax.set_ylim(0, 80)
+        ax.set_xticklabels([dl for _, dl in ds_list], fontsize=7.4)
+        ax.set_title(title, fontsize=8.0)
+        ax.set_ylim(0, 84)
         ax.grid(True, axis="y", linestyle="--", alpha=0.25)
+    axes[0].set_ylabel("QA F1 (%)")
 
-    # Panel (c): Pure-Transformer Qwen3-4B across datasets
-    ax_c = axes[1, 0]
+    ax_c = axes[2]
     mv_p = models.get("Qwen3-4B-bf16", {}).get("datasets", {})
     pure_arms = [
-        ("Full-Prefill", "Full-Prefill", "#2c3e50"),
-        ("Zero-Refresh", "Zero-Refr.", "#95a5a6"),
-        ("EPIC-style Seam (w=32)", "Seam (w=32)", "#d35400"),
-        ("EPIC-style Wide Seam (15%)", "Wide (15%)", "#f39c12"),
-        ("CacheBlend-style Page (15%)", "Probe (15%)", "#8e44ad"),
-        ("QuerySelect-Page (15%)", "QS (15%)", "#2471a3"),
-        ("QuerySelect-Page (25%)", "QS (25%)", "#1e8449"),
+        ("Full-Prefill", "Full prefill", "#2c3e50"),
+        ("EPIC-style Seam (w=32)", "32-tok seam", "#d35400"),
+        ("EPIC-style Wide Seam (15%)", "15% wide seam", "#f39c12"),
+        ("CacheBlend-style Page (15%)", "Entry-probe 15%", "#8e44ad"),
+        ("QuerySelect-Page (15%)", "Page refr. 15%", "#2471a3"),
+        ("QuerySelect-Page (25%)", "Page refr. 25%", "#1e8449"),
     ]
     xp = np.arange(len(ds_list))
     n_p = len(pure_arms)
@@ -295,87 +287,97 @@ def make_fig3(exp2: dict[str, Any], exp3: dict[str, Any] | None, res_dir: Path, 
         vals = [mv_p[dk]["arms"][ak]["f1_mean"] for dk, _ in ds_list]
         ax_c.bar(xp + (a_i - (n_p - 1) / 2.0) * wp, vals, width=wp, color=col, label=albl)
     ax_c.set_xticks(xp)
-    ax_c.set_xticklabels([dl for _, dl in ds_list], fontsize=8.2)
-    ax_c.legend(loc="upper right", ncol=2, frameon=True, framealpha=0.95, fontsize=7.5, columnspacing=0.45, borderpad=0.2)
-    ax_c.set_ylabel("QA F1 (%)")
-    ax_c.set_title("(c) Qwen3-4B Pure Control (bf16)")
-    ax_c.set_ylim(0, 80)
+    ax_c.set_xticklabels([dl for _, dl in ds_list], fontsize=7.4)
+    ax_c.set_title("(c) Qwen3-4B Control", fontsize=8.0)
     ax_c.grid(True, axis="y", linestyle="--", alpha=0.25)
+    ax_c.legend(loc="upper right", ncol=1, frameon=True, framealpha=0.94, fontsize=6.0, borderpad=0.18, labelspacing=0.15, handlelength=1.0)
 
-    # Panel (d): Independent scatter of eager H100 TTFT speedup vs matched N=25 HotpotQA F1 recovery (NO connecting lines!)
-    ax_d = axes[1, 1]
-    if has_exp3:
-        assert exp3 is not None
-        # Compute matched N=25 HotpotQA subset (q_idx 1..25) directly from Exp2 JSONL rows
-        sub25_rec: dict[str, dict[str, float]] = {}
-        for m_lbl in ("Qwen3-4B-bf16", "Qwen3.5-4B-bf16", "Qwen3.5-9B-bf16"):
-            rp = res_dir / f"exp2_v2_{m_lbl}_rows.jsonl"
-            by_arm: dict[str, list[float]] = {}
-            for ln in rp.read_text(encoding="utf-8").splitlines():
-                if not ln.strip():
-                    continue
-                r = json.loads(ln)
-                if r["dataset"] == "hotpotqa" and 1 <= int(r["q_idx"]) <= 25:
-                    by_arm.setdefault(r["arm"], []).append(r["f1"] * 100.0)
-            f_full = float(np.mean(by_arm["Full-Prefill"]))
-            sub25_rec[m_lbl] = {a: 100.0 * float(np.mean(vs)) / max(f_full, 1e-6) for a, vs in by_arm.items()}
-
-        # True Full-Prefill reference point at (1.0, 100.0)
-        ax_d.scatter([1.0], [100.0], color="#c0392b", marker="*", s=60, zorder=6, label="Full (1.0x)")
-
-        plot_specs = [
-            ("Qwen3-4B-bf16", "Pure 3-4B", "#7f8c8d", "^", [
-                ("Prefix-Only (d0)", "P", (5, -9)),
-                ("EPIC-style Seam (w=32)", "S32", (5, 3)),
-                ("QuerySelect-Page (15%)", "Q15", (-8, 6)),
-                ("QuerySelect-Page (25%)", "Q25", (-24, -4)),
-            ]),
-            ("Qwen3.5-4B-bf16", "Hyb 3.5-4B", "#2471a3", "o", [
-                ("Prefix-Only (d0)", "P", (-10, 5)),
-                ("LinearKV + Seam (w=32)", "EO", (5, 1)),
-                ("HYPIC-LowRank16 (w=32)", "LR", (5, -4)),
-                ("QuerySelect-GDN (15%)", "Q15", (-23, -7)),
-                ("QuerySelect-GDN (25%)", "Q25", (5, 3)),
-            ]),
-            ("Qwen3.5-9B-bf16", "Hyb 3.5-9B", "#1e8449", "s", [
-                ("Prefix-Only (d0)", "P", (5, 5)),
-                ("LinearKV + Seam (w=32)", "EO", (5, -4)),
-                ("HYPIC-LowRank16 (w=32)", "LR", (-18, 3)),
-                ("QuerySelect-GDN (15%)", "Q15", (5, -3)),
-                ("QuerySelect-GDN (25%)", "Q25", (-22, 4)),
-            ]),
-        ]
-        for m_lbl, mlbl_short, col, mk, arm_pairs in plot_specs:
-            tm = exp3["models"][m_lbl]["arms"]
-            rec_m = sub25_rec[m_lbl]
-            # Prefix-Only as hollow marker; PIC arms as filled independent scatter points
-            px0, py0 = tm["Prefix-Only (d0)"]["speedup_vs_full"], rec_m["Prefix-Only (d0)"]
-            ax_d.scatter([px0], [py0], facecolors="none", edgecolors=col, marker=mk, s=19, linewidths=1.15, zorder=5)
-            ax_d.annotate("P", (px0, py0), xytext=arm_pairs[0][2], textcoords="offset points", fontsize=7.4, color=col)
-            xs, ys = [], []
-            for ak, tshort, off in arm_pairs[1:]:
-                xi, yi = tm[ak]["speedup_vs_full"], rec_m[ak]
-                xs.append(xi)
-                ys.append(yi)
-                ax_d.annotate(tshort, (xi, yi), xytext=off, textcoords="offset points", fontsize=7.4, color=col)
-            ax_d.scatter(xs, ys, color=col, marker=mk, s=19, zorder=4, label=mlbl_short)
-
-        ax_d.axvline(1.0, color="#c0392b", linestyle="--", linewidth=0.9, alpha=0.8)
-        ax_d.axhline(100.0, color="#2c3e50", linestyle=":", linewidth=0.85, alpha=0.75)
-        ax_d.set_xlabel("Eager HF speedup vs. Full (H100)")
-        ax_d.set_ylabel("Hotpot F1 recov. (N=25, %)")
-        ax_d.set_title("(d) Eager TTFT vs. N=25 F1 (hollow=d0)")
-        ax_d.set_xlim(0.24, 1.18)
-        ax_d.set_ylim(33, 112)
-        ax_d.grid(True, linestyle="--", alpha=0.25)
-        ax_d.legend(loc="lower left", ncol=2, frameon=True, framealpha=0.95, fontsize=7.1, columnspacing=0.4, handletextpad=0.18, borderpad=0.2)
-
-    handles, labels = axes[0, 0].get_legend_handles_labels()
+    handles, labels = axes[0].get_legend_handles_labels()
     fig.legend(
         handles, labels, loc="upper center", ncol=4, frameon=True, framealpha=0.95,
-        bbox_to_anchor=(0.5, 1.045), fontsize=7.6, columnspacing=0.65, handletextpad=0.35,
+        bbox_to_anchor=(0.44, 1.07), fontsize=6.6, columnspacing=0.6, handletextpad=0.3, borderpad=0.22,
     )
-    fig.tight_layout(rect=(0, 0, 1, 0.935), h_pad=1.25, w_pad=1.0)
+    fig.tight_layout(rect=(0, 0, 1, 0.88), w_pad=0.55)
+    fig.savefig(out_pdf, bbox_inches="tight", metadata=BLANK_META)
+    plt.close(fig)
+
+
+def make_fig4(exp2: dict[str, Any], exp3: dict[str, Any] | None, res_dir: Path, out_pdf: Path) -> None:
+    """Fig 4: Dedicated full-width 1x3 eager H100 latency vs. N=25 HotpotQA F1 recovery (large, zero-overlap labels)."""
+    if not exp3 or not exp3.get("models"):
+        return
+    sub25_rec: dict[str, dict[str, float]] = {}
+    for m_lbl in ("Qwen3-4B-bf16", "Qwen3.5-4B-bf16", "Qwen3.5-9B-bf16"):
+        rp = res_dir / f"exp2_v2_{m_lbl}_rows.jsonl"
+        by_arm: dict[str, list[float]] = {}
+        for ln in rp.read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            r = json.loads(ln)
+            if r["dataset"] == "hotpotqa" and 1 <= int(r["q_idx"]) <= 25:
+                by_arm.setdefault(r["arm"], []).append(r["f1"] * 100.0)
+        f_full = float(np.mean(by_arm["Full-Prefill"]))
+        sub25_rec[m_lbl] = {a: 100.0 * float(np.mean(vs)) / max(f_full, 1e-6) for a, vs in by_arm.items()}
+
+    fig, axes = plt.subplots(1, 3, figsize=(5.5, 2.2), dpi=300, sharey=True)
+
+    panel_specs = [
+        ("Qwen3-4B-bf16", "(a) Qwen3-4B Control", "#566573", "^", [
+            ("Prefix-Only (d0)", "Prefix", (6, -3), True),
+            ("EPIC-style Seam (w=32)", "32-tok seam", (6, -3), False),
+            ("QuerySelect-Page (15%)", "15% refr.", (-14, -14), False),
+            ("QuerySelect-Page (25%)", "25% refr.", (-10, 7), False),
+        ]),
+        ("Qwen3.5-4B-bf16", "(b) Qwen3.5-4B Hybrid", "#2471a3", "o", [
+            ("Prefix-Only (d0)", "Prefix", (-14, -14), True),
+            ("LinearKV + Seam (w=32)", "Overwrite", (-22, -13), False),
+            ("HYPIC-LowRank16 (w=32)", "Low-rank", (5, 0), False),
+            ("QuerySelect-GDN (15%)", "15% refr.", (-26, -13), False),
+            ("QuerySelect-GDN (25%)", "25% refr.", (-8, 7), False),
+        ]),
+        ("Qwen3.5-9B-bf16", "(c) Qwen3.5-9B Hybrid", "#1e8449", "s", [
+            ("Prefix-Only (d0)", "Prefix", (-14, 7), True),
+            ("LinearKV + Seam (w=32)", "Overwrite", (-48, -13), False),
+            ("HYPIC-LowRank16 (w=32)", "Low-rank", (-46, 3), False),
+            ("QuerySelect-GDN (15%)", "15% refr.", (-47, -4), False),
+            ("QuerySelect-GDN (25%)", "25% refr.", (-20, 7), False),
+        ]),
+    ]
+
+    for idx, (m_lbl, title, col, mk, arms) in enumerate(panel_specs):
+        ax = axes[idx]
+        tm = exp3["models"][m_lbl]["arms"]
+        rec_m = sub25_rec[m_lbl]
+        # Target faster-and-matched region shading (x >= 1.0, y >= 95%)
+        ax.axvspan(1.0, 1.18, ymin=(95.0 - 42.0) / (114.0 - 42.0), ymax=1.0, color="#d5f5e3", alpha=0.45, zorder=0)
+        ax.axvline(1.0, color="#c0392b", linestyle="--", linewidth=0.9, alpha=0.8)
+        ax.axhline(100.0, color="#2c3e50", linestyle=":", linewidth=0.85, alpha=0.75)
+        ax.scatter([1.0], [100.0], color="#c0392b", marker="*", s=68, zorder=6)
+        ax.annotate("Full", (1.0, 100.0), xytext=(-14, 6), textcoords="offset points", fontsize=7.4, color="#c0392b", fontweight="bold")
+
+        for ak, lbl, (dx, dy), is_prefix in arms:
+            xi, yi = tm[ak]["speedup_vs_full"], rec_m[ak]
+            if is_prefix:
+                ax.scatter([xi], [yi], facecolors="none", edgecolors=col, marker=mk, s=30, linewidths=1.35, zorder=5)
+            else:
+                ax.scatter([xi], [yi], color=col, marker=mk, s=28, zorder=4)
+            ax.annotate(
+                lbl, (xi, yi), xytext=(dx, dy), textcoords="offset points",
+                fontsize=7.1, color=col, zorder=7,
+                fontweight="bold" if lbl in ("Overwrite", "Low-rank") and m_lbl == "Qwen3.5-9B-bf16" else "normal",
+                bbox=dict(facecolor="white", edgecolor="none", pad=0.4, alpha=0.86),
+            )
+
+        ax.set_title(title, fontsize=8.1)
+        ax.set_xlim(0.20, 1.18)
+        ax.set_ylim(42, 114)
+        ax.set_xticks([0.25, 0.50, 0.75, 1.00])
+        ax.grid(True, linestyle="--", alpha=0.25)
+        if idx == 1:
+            ax.set_xlabel("Eager PyTorch speedup vs. full prefill (H100)")
+    axes[0].set_ylabel("Hotpot F1 recov. (N=25, %)")
+
+    fig.tight_layout(w_pad=0.55)
     fig.savefig(out_pdf, bbox_inches="tight", metadata=BLANK_META)
     plt.close(fig)
 
@@ -394,8 +396,9 @@ def main() -> None:
 
     make_fig1(exp1, fig_dir / "fig1_v2_causal_and_spectrum.pdf")
     make_fig2(exp1, exp2, geom, fig_dir / "fig2_v2_compression_tradeoff.pdf")
-    make_fig3(exp2, exp3, res_dir, fig_dir / "fig3_v2_longbench_pareto.pdf")
-    print("Generated LMF-KV v2 figures (TrueType-only, zero Type-3 fonts, blank metadata)")
+    make_fig3(exp2, fig_dir / "fig3_v2_longbench_pareto.pdf")
+    make_fig4(exp2, exp3, res_dir, fig_dir / "fig4_v2_timing_scatter.pdf")
+    print("Generated LMF-KV v2 ICLR figures (5.5in native, TrueType-only, zero Type-3 fonts, blank metadata)")
 
 
 if __name__ == "__main__":

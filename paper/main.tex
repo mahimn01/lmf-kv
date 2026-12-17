@@ -5,126 +5,65 @@
 
 \title{What Limits Affine State Compression in Hybrid Context Caches?}
 
-\author{
-  Mahimn Patel \\
-  University of Toronto \\
-  \texttt{mahimn.patel@mail.utoronto.ca}
-}
+\author{Mahimn Patel \\
+University of Toronto \\
+\texttt{mahimn.patel@mail.utoronto.ca}}
 
 \begin{document}
 \maketitle
+\ifdefined\BuildAnonymous
+  % Standard ICLR review header
+\else
+  \lhead{Preprint.}
+\fi
 
 \begin{abstract}
-Reordering passages changes both attention key--value (KV) pairs and incoming recurrent states, complicating position-independent context caching in hybrid models.
-We evaluate unquantized \texttt{bfloat16} \mbox{Qwen3.5-4B} and \mbox{Qwen3.5-9B} hybrids and a pure Transformer control (\mbox{Qwen3-4B}), measuring storage, pooled F1 on shuffled HotpotQA, \mbox{2WikiMultihopQA}, and MuSiQue passages, and eager H100 latency on HotpotQA.
-Low-rank \texttt{int8} factorization shrinks recurrent transition matrices (propagators) by $\compNineBPgOpCompX\times$--$\compFourBHypOpCompX\times$, leaving additive states and convolution buffers at $\compNineBPgStPct\%$ of compressed 9B recurrent page storage.
-Once dense and compressed 9B passage caches include attention KV and every document's exit state, $\storNineBPoolActiveCompX\times$ compression of active recurrent storage falls to $\storNineBPoolFullCompX\times$ for total logical storage ($\storNineBPoolHypDenseFullTot$ to $\storNineBPoolHypLrFullTot$~MiB/1k tokens, $-\storNineBPoolFullSavePct\%$).
-On the 4B hybrid, passage transport beats our local seam-then-overwrite control, while on 9B, refreshing interior pages with a $25\%$ token budget significantly outperforms low-rank but not dense transport.
-Despite recomputing $\approx\qaNineBQsTwentyFiveTotTokVsSeamX\times$ as many tokens as $32$-token seams, page refresh trails full prefill, with \mbox{2WikiMultihopQA} accounting for $\qaNineBGapTwoWikiSharePct\%$ of the F1 gap.
-No timed method turns fewer recomputed tokens into a matched-quality speedup in eager PyTorch, where even exact first-document prefix hits trail single-call full prefill.
+Position-independent caching lets a model reuse a passage's cache in any order, but hybrid models like Qwen3.5 carry a recurrent state across passages as well as attention KV.
+We measure what limits compressing that state on unquantized \texttt{bfloat16} Qwen3.5-4B and 9B hybrids alongside a Qwen3-4B Transformer control.
+Rank-16 \texttt{int8} factorization shrinks the recurrent transition map by $\compNineBPgOpCompX\times$--$\compFourBHypOpCompX\times$, yet additive states and convolution buffers still take $\compNineBPgStPct\%$ of compressed 9B recurrent page storage.
+Once attention KV and per-passage exit states are counted on 9B passage caches, a $\storNineBPoolActiveCompX\times$ reduction in active recurrent storage becomes $\storNineBPoolFullCompX\times$ in total logical memory.
+On shuffled HotpotQA, 2WikiMultihopQA, and MuSiQue, passage transport beats an overwrite control on the 4B hybrid, while a $25\%$ page-refresh budget beats overwrite and low-rank transport on 9B without significantly beating dense transport.
+Full prefill still leads, with 2WikiMultihopQA accounting for $\qaNineBGapTwoWikiSharePct\%$--$\qaFourBGapTwoWikiSharePct\%$ of the gap.
+In eager PyTorch, no timed reuse method beats full prefill latency at matched quality.
+Hybrid cache compression should target additive states and selective exit storage, not only the transition map.
 \end{abstract}
 
-\setlength{\parskip}{0.34em}
-\interlinepenalty=10000
-\clubpenalty=10000
-\widowpenalty=10000
 \section{Introduction}
 \label{sec:intro}
 
-\textbf{Reordering passages changes what a model needs from its cache.}
-Suppose one query retrieves passage $A$ followed by $B$, and another retrieves $B$ followed by $A$. An exact-prefix cache can reuse a shared system prompt, but neither passage has the same prefix in both requests \citep{kwon2023pagedattention,zheng2024sglang,pan2025marconi}. Position-independent context (PIC) caching aims to encode each passage once and reuse it in either order.
+\textbf{Reordering passages changes both attention history and incoming recurrent state in hybrid models.}
+When one query retrieves passage $A$ then $B$ and another retrieves $B$ then $A$, exact-prefix caches cannot share either passage \citep{kwon2023pagedattention,zheng2024sglang,pan2025marconi}. Position-independent context (PIC) caching encodes each passage once for reuse in any order. In Transformers, shifting rotary embeddings (RoPE) \citep{su2024roformer} realigns keys, and prior methods recover cross-passage attention by refreshing boundary tokens \citep{hu2025epic}, selecting tokens by KV deviation or query relevance \citep{yao2025cacheblend,wang2026fusionrag,wang2026prophetkv}, or adapting training \citep{lu2024turborag,ma2024blockattention,yang2025kvlink}.
 
-In a Transformer, shifting rotary position embeddings (RoPE) \citep{su2024roformer} aligns the cached keys of $B$ with their new positions. Its keys and values (KV) still lack the influence of $A$. Existing methods recompute boundary tokens \citep{hu2025epic}, select tokens by KV changes or query relevance \citep{yao2025cacheblend,wang2026fusionrag,wang2026prophetkv}, or adapt training and linking to cached passages \citep{lu2024turborag,ma2024blockattention,yang2025kvlink}.
+Hybrid models add recurrent state across passages. Qwen3.5-4B and Qwen3.5-9B interleave three GatedDeltaNet (GDN) layers per full-attention layer \citep{yang2024deltanet,yang2025gateddeltanet,qwen35team2026}. After a short warm-up \emph{seam} at the start of $B$, HYPIC \citep{liu2026hypic} transports the incoming state $S$ across the rest of $B$ via a cached affine map $S \mapsto PS + U$, where $P$ is the \emph{propagator} and $U$ is the \emph{additive state}. Yet even if $P$ shrinks dramatically, each span still stores $U$ and a convolution buffer, and reusing any passage first without replay requires caching every passage's full exit state.
 
-Hybrid models add a second dependence on passage order. Qwen3.5-4B and Qwen3.5-9B use three GatedDeltaNet (GDN) layers for every full-attention layer \citep{yang2024deltanet,yang2025gateddeltanet,qwen35team2026}. When $B$ follows $A$, each GDN layer starts $B$ with the recurrent state left by $A$. How can we use that state if we encoded $B$ in isolation?
+We measure this storage floor, its quality trade-offs on shuffled HotpotQA \citep{yang2018hotpotqa}, 2WikiMultihopQA \citep{ho2020twowiki}, and MuSiQue \citep{trivedi2022musique} from LongBench \citep{bai2024longbench}, and its eager H100 latency across both Qwen3.5 hybrids and a pure-Transformer control (Qwen3-4B \citep{yang2025qwen3}):
 
-HYPIC \citep{liu2026hypic} recomputes the first few tokens of $B$, called the \emph{seam}. It then transports the resulting state $S$ through the rest of $B$ using a cached affine map $S \mapsto PS + U$. The \emph{propagator} $P$ carries forward the incoming state. The \emph{additive state} $U$ captures what the remaining tokens contribute for fixed layer inputs. Even if $P$ is small, reusing any passage first without replay requires storing every candidate's exit state.
+\begin{enumerate}[leftmargin=1.4em,itemsep=0.14em,topsep=0.08em]
+  \item \textbf{Storage floor (Section~\ref{sec:storage}).}
+  Rank-16 \texttt{int8} factorization shrinks $P$ by $\compNineBPgOpCompX\times$--$\compFourBHypOpCompX\times$, leaving $U$ and convolution buffers at $\compNineBPgStPct\%$ of compressed 9B recurrent page storage. Once attention KV and all per-passage exit states are included, $\storNineBPoolActiveCompX\times$ active recurrent compression on 9B passage caches drops to $\storNineBPoolFullCompX\times$ total logical memory ($\storNineBPoolHypDenseFullTot \to \storNineBPoolHypLrFullTot$~MiB/1k tokens, $-\storNineBPoolFullSavePct\%$).
 
-\emph{How much smaller is the full cache, and what does reuse cost in answer quality and latency?} We vary refresh budgets on both hybrids and a pure Transformer, Qwen3-4B. We shuffle passages per question on three LongBench tasks \citep{bai2024longbench}, HotpotQA \citep{yang2018hotpotqa}, 2WikiMultihopQA \citep{ho2020twowiki}, and MuSiQue \citep{trivedi2022musique}.
+  \item \textbf{Cache sensitivity (Section~\ref{sec:diag}).}
+  In cache-substitution diagnostics, resetting recurrent state at passage seams and substituting isolated attention KV both lower average F1 across both hybrids, with the steepest drops on 2WikiMultihopQA.
 
-\begin{enumerate}[leftmargin=1.5em,itemsep=0.18em,topsep=0.12em]
-  \item \textbf{Both hybrids lose F1 when we disrupt either form of history.}
-  In Section~\ref{sec:diag} we reset recurrent and convolution states at passage boundaries or substitute isolated KV for every document. The substitution, \texttt{IsolatedKV-Splice}, holds final states and buffers fixed and uses no block mask.
+  \item \textbf{Quality trade-offs (Section~\ref{sec:eval}).}
+  Passage transport beats our seam-then-overwrite control on 4B ($\qaFourBPoolHypVsLinKvDiffFOne$ dense, $\qaFourBPoolHypLrVsLinKvDiffFOne$ low-rank F1). On 9B, $25\%$ page refresh beats overwrite ($\qaNineBPoolQsTwentyFiveVsLinKvDiffFOne$) and low-rank transport ($\qaNineBPoolQsTwentyFiveVsHypLrDiffFOne$) while recomputing $\qaNineBQsTwentyFiveTotTokVsSeamX\times$ as many tokens as 32-token seams, yet does not significantly beat dense transport. Full prefill still leads, with 2WikiMultihopQA driving $\qaNineBGapTwoWikiSharePct\%$--$\qaFourBGapTwoWikiSharePct\%$ of the gap.
 
-  \item \textbf{On 9B, counting exits and KV reduces passage compression from $\storNineBPoolActiveCompX\times$ to $\storNineBPoolFullCompX\times$.}
-  Rank-16 \texttt{int8} factors shrink $P$ by $\compNineBPgOpCompX\times$--$\compFourBHypOpCompX\times$. On 9B, $U$ and convolution buffers then account for $\compNineBPgStPct\%$ of active recurrent page storage. For passage caches, compressing $P$ and quantizing $U$ cut active recurrent storage from $\storNineBPoolHypDenseTokWgt$ to $\storNineBPoolHypLrTokWgt$~MiB/1k tokens. Including KV and all exits in both designs leaves $\storNineBPoolFullSavePct\%$ savings overall, as Section~\ref{sec:method} shows.
-
-  \item \textbf{Transport beats overwrite on the 4B hybrid, and $25\%$ page refresh beats low-rank transport on 9B.}
-  Section~\ref{sec:eval} reports 4B pooled F1 gains of $\qaFourBPoolHypVsLinKvDiffFOne$ for dense and $\qaFourBPoolHypLrVsLinKvDiffFOne$ for rank-16 transport over our local control. On 9B, page refresh beats overwrite at both $15\%$ and $25\%$ of all document tokens. Neither budget significantly beats dense transport. At $25\%$, page refresh recomputes $\qaNineBQsTwentyFiveTotTokVsSeamX\times$ as many tokens as 32-token seams.
-
-  \item \textbf{No timed method reduces latency at matched quality.}
-  In eager HuggingFace PyTorch on an H100, even exact prefix hits trail single-call full prefill on all three checkpoints. Both 9B methods with faster medians raise 95th-percentile latency and lose F1 on the reconstructed timing subset. Without CUDA traces, the causes in Section~\ref{sec:timing} remain hypotheses.
+  \item \textbf{Eager runtime caveat (Section~\ref{sec:timing}).}
+  In eager HuggingFace PyTorch on H100, even exact first-passage prefix reuse is slower than single-call full prefill on all three checkpoints, and no timed method delivers a speedup at matched quality.
 \end{enumerate}
 
-\section{Model Geometry and Cache-Substitution Diagnostics}
-\label{sec:diag}
+\section{Affine State Transport and the Storage Floor}
+\label{sec:storage}
 
-\textbf{Both resetting recurrent state and replacing attention KV lower average F1.}
-We test each change separately within each hybrid, keeping the weights fixed.
+\textbf{Compressing the transition map leaves most of a hybrid context cache untouched.}
+We first recall the cache dimensions and affine map, then establish the complete logical storage ledger for pages and full passages.
 
-All three checkpoints use unquantized \texttt{bfloat16} weights and PyTorch scaled dot-product attention (SDPA) in HuggingFace. The pure Transformer, \texttt{Qwen/Qwen3-4B} \citep{yang2025qwen3}, has 36 grouped-query attention (GQA) layers, $H{=}2560$, $H_q{=}32$, $H_{kv}{=}8$, $D_{\mathrm{head}}{=}128$, and a vocabulary of $151{,}936$ tokens. Its KV cache occupies $140.625$~MiB/1k tokens.
+\subsection{Model Geometry and Within-Layer Affine Transport}
+\label{sec:affine}
 
-\noindent\textbf{The two hybrids share the same cache dimensions.}
-The 32 layers of \texttt{Qwen/Qwen3.5-4B} follow a 3:1 pattern. Eight full-attention layers at indices $3,7,\dots,31$ use $H_q{=}16$, $H_{kv}{=}4$, and $D_{\mathrm{head}}{=}256$. KV storage falls to $\compFourBPgDenseKv$~MiB/1k tokens. The other 24 layers use GDN with $H_v{=}32$, $D_k{=}D_v{=}128$, and a width-4 causal depthwise convolution, \texttt{Conv1d}. The model has $H{=}2560$ and a vocabulary of $248{,}320$ tokens.
+All three checkpoints run in unquantized \texttt{bfloat16} with PyTorch SDPA. The pure Transformer (Qwen3-4B) has 36 GQA layers ($H{=}2560$, $H_q{=}32$, $H_{kv}{=}8$, $D_{\mathrm{head}}{=}128$), needing $140.625$~MiB/1k tokens of KV. Both Qwen3.5 hybrids have 32 layers in a 3:1 pattern: eight full-attention layers ($H_q{=}16$, $H_{kv}{=}4$, $D_{\mathrm{head}}{=}256$) use only $\compFourBPgDenseKv$~MiB/1k tokens of KV, while 24 GDN layers each hold $H_v{=}32$ recurrent matrices $S_t\in\mathbb{R}^{128\times 128}$ (768 heads total) plus a width-4 causal \texttt{Conv1d} buffer costing $1.5$~MiB per span. Qwen3.5-9B widens $H$ from $2560$ to $4096$ with identical cache dimensions.
 
-\texttt{Qwen/Qwen3.5-9B} increases $H$ to $4096$ while keeping the same KV footprint and $768$ recurrent heads of size $128{\times}128$. Two checkpoints cannot establish a scaling law. The pure Transformer also differs in tokenizer, weights, and training data, so cross-model comparisons cannot isolate architecture.
-
-In \texttt{Exp1} we take the first $\causFourBHotpotN$ permuted contexts from each $\qaFourBHotpotN$-question split of \texttt{Exp2} in Section~\ref{sec:eval}. This yields $150$ distinct questions and $300$ model--query cases on \expOneGpu{}. \texttt{Full-Prefill} runs the concatenated input in one pass.
-
-\begin{itemize}[leftmargin=1.4em,itemsep=0.16em,topsep=0.1em]
-  \item \textbf{ResetGDN removes recurrent history at each passage boundary.}
-  Before each passage $d_j$ with $j\geq 1$, we restore all 24 GDN states and \texttt{Conv1d} buffers to their values after the system prefix, $S_{\mathrm{sys}}$. Each passage can attend to all earlier KV. Resets can still change the inputs to later attention layers.
-
-  \item \textbf{IsolatedKV-Splice substitutes cached KV at question time.}
-  Starting from the cached system prefix, we process all documents together with unrestricted attention. We retain the final GDN states and \texttt{Conv1d} buffers. Before the question, we replace every document's KV with independently computed KV and shift keys with RoPE. We also replace the first document $d_0$ at its original offset.
-\end{itemize}
-
-\noindent\textbf{These tests cannot separate the two sources of error.}
-\texttt{IsolatedKV-Splice} uses no block mask during encoding. Its isolated KV lack earlier recurrent history, while the retained states reflect cross-passage attention. We cannot add the losses to attribute independent effects or infer that every hybrid PIC method needs both mechanisms.
-
-\begin{table}[t]
-  \centering
-  \caption{\textbf{Both cache interventions lower average F1 on each hybrid.} We test $300$ unquantized \texttt{bfloat16} model--query cases, $N{=}50$ per split on \expOneGpu{}. \texttt{ResetGDN} resets GDN and convolution state at passage boundaries. \texttt{IsolatedKV-Splice} replaces all document KV while retaining final states from unrestricted encoding. First-token KL ranges from about $0.91$ to $1.84$~nats. The $95\%$ interval for the 9B MuSiQue reset effect includes zero, $[\causNineBMusiqueResetGdnDiffLo,\causNineBMusiqueResetGdnDiffHi]$.}
-  \label{tab:diag}
-  \footnotesize
-  \setlength{\tabcolsep}{4.2pt}
-  \begin{tabular}{@{}llccccc@{}}
-    \toprule
-    \textbf{Model} & \textbf{Dataset ($N{=}50$)} & \textbf{Full F1} & \textbf{ResetGDN F1 ($\Delta$)} & \textbf{Reset KL} & \textbf{IsoKV-Splice F1 ($\Delta$)} & \textbf{Splice KL} \\
-    \midrule
-    \texttt{Qwen3.5-4B} & \texttt{HotpotQA}   & $\causFourBHotpotFullFOne$   & $\causFourBHotpotResetGdnFOne$ ($\causFourBHotpotResetGdnDiff$)   & $\causFourBHotpotResetGdnKl$   & $\causFourBHotpotBlockAttnFOne$ ($\causFourBHotpotBlockAttnDiff$)   & $\causFourBHotpotBlockAttnKl$ \\
-    \texttt{Qwen3.5-4B} & \texttt{2WikiMQA}   & $\causFourBTwoWikiFullFOne$  & $\causFourBTwoWikiResetGdnFOne$ ($\causFourBTwoWikiResetGdnDiff$) & $\causFourBTwoWikiResetGdnKl$  & $\causFourBTwoWikiBlockAttnFOne$ ($\causFourBTwoWikiBlockAttnDiff$) & $\causFourBTwoWikiBlockAttnKl$ \\
-    \texttt{Qwen3.5-4B} & \texttt{MuSiQue}    & $\causFourBMusiqueFullFOne$  & $\causFourBMusiqueResetGdnFOne$ ($\causFourBMusiqueResetGdnDiff$) & $\causFourBMusiqueResetGdnKl$  & $\causFourBMusiqueBlockAttnFOne$ ($\causFourBMusiqueBlockAttnDiff$) & $\causFourBMusiqueBlockAttnKl$ \\
-    \midrule
-    \texttt{Qwen3.5-9B} & \texttt{HotpotQA}   & $\causNineBHotpotFullFOne$   & $\causNineBHotpotResetGdnFOne$ ($\causNineBHotpotResetGdnDiff$)   & $\causNineBHotpotResetGdnKl$   & $\causNineBHotpotBlockAttnFOne$ ($\causNineBHotpotBlockAttnDiff$)   & $\causNineBHotpotBlockAttnKl$ \\
-    \texttt{Qwen3.5-9B} & \texttt{2WikiMQA}   & $\causNineBTwoWikiFullFOne$  & $\causNineBTwoWikiResetGdnFOne$ ($\causNineBTwoWikiResetGdnDiff$) & $\causNineBTwoWikiResetGdnKl$  & $\causNineBTwoWikiBlockAttnFOne$ ($\causNineBTwoWikiBlockAttnDiff$) & $\causNineBTwoWikiBlockAttnKl$ \\
-    \texttt{Qwen3.5-9B} & \texttt{MuSiQue}    & $\causNineBMusiqueFullFOne$  & $\causNineBMusiqueResetGdnFOne$ ($\causNineBMusiqueResetGdnDiff$) & $\causNineBMusiqueResetGdnKl$  & $\causNineBMusiqueBlockAttnFOne$ ($\causNineBMusiqueBlockAttnDiff$) & $\causNineBMusiqueBlockAttnKl$ \\
-    \bottomrule
-  \end{tabular}
-\end{table}
-
-\begin{figure}[t]
-  \centering
-  \includegraphics[width=\textwidth]{figures/fig1_v2_causal_and_spectrum.pdf}
-  \caption{\textbf{Both interventions reduce F1, and the share of active heads varies by layer.} Panel~a shows $95\%$ bootstrap intervals for mean \texttt{bfloat16} scores at $N{=}50$ per split. Panel~b counts head--span pairs with $\|P_h\|_F/\sqrt{128}\ge 0.01$ across 768 heads. The 200 original 2Wiki passages of at least 64 tokens yield 531 full 256-token pages and 200 tails after eight-token seams. Of these tails, 198 retain at least 64 tokens. The $\specNineBPagePrunedPct\%$--$\specFourBTailPrunedPct\%$ below threshold skip residual factors but keep \texttt{fp16} $\gamma$.}
-  \label{fig:diag_spec}
-\end{figure}
-
-\noindent\textbf{The largest F1 losses occur on 2WikiMultihopQA.}
-\texttt{ResetGDN} loses $15.6$--$20.7$ F1 points on 4B and $9.3$--$25.0$ on 9B. The 9B MuSiQue $95\%$ confidence interval includes zero. \texttt{IsolatedKV-Splice} loses $15.2$--$24.1$ points on 4B and $14.3$--$30.4$ on 9B. Table~\ref{tab:diag} and Figure~\ref{fig:diag_spec} show all six model--dataset pairs. First-token KL spans about $0.91$--$1.84$~nats.
-
-\section{Affine State Transport, Storage Bottlenecks, and Selectors}
-\label{sec:method}
-
-\textbf{Compressing the propagator leaves much of the cache untouched.}
-Each span still needs its additive state and convolution buffer. Reuse in arbitrary order also requires an exit state for every candidate first passage if we want to avoid replaying it.
-
-\subsection{How a Span Transforms the Incoming State}
-
-\textbf{For fixed layer inputs, one affine map can replace a sequence of recurrent updates.}
-In HuggingFace's \texttt{Qwen3\_5GatedDeltaNet}, each value head $h\in[H_v]$ stores $S_t\in\mathbb{R}^{D_k\times D_v}$ with $D_k{=}D_v{=}128$. The width-4 causal \texttt{Conv1d} needs three tokens of history. Its four-slot buffer costs $1.5$~MiB per span across 24 layers.
-
-After convolution and $L_2$ normalization of $q_t$ and $k_t$, token $t=1,\dots,L_p$ applies multiplicative decay $g_t=\exp(\tilde{g}_t)$ and updates the state via
+After depthwise convolution and $L_2$-normalized projections, token $t=1,\dots,L_p$ applies decay $g_t=\exp(\tilde{g}_t)$ and updates each GDN head via
 \begin{equation}
   S_t \;=\; g_t S_{t-1} + \beta_t k_t \bigl(v_t^\top - g_t k_t^\top S_{t-1}\bigr)
   \;=\; \underbrace{g_t \bigl(I_{D_k} - \beta_t k_t k_t^\top\bigr)}_{A_t} S_{t-1} \;+\; \underbrace{\beta_t k_t v_t^\top}_{B_t},
@@ -134,50 +73,287 @@ with readout $y_t^\top = (q_t / \sqrt{D_k})^\top S_t$.
 
 \begin{proposition}[Within-layer left-affine span transport]
 \label{prop:affine}
-Fix the projected inputs $k_t,v_t,g_t,\beta_t$ for all $L_p$ tokens and let $D_k{=}D_v$. Unrolling Eq.~\eqref{eq:gdn} gives the exact map
+For fixed projected inputs $k_t,v_t,g_t,\beta_t$ across $L_p$ tokens and $D_k{=}D_v$, unrolling Eq.~\eqref{eq:gdn} yields the exact affine map
 \[
   \mathcal{T}_p(S_{\mathrm{in}})=P_p S_{\mathrm{in}}+U_p,\qquad
   P_p=A_{L_p} A_{L_p-1}\cdots A_1,\qquad
-  U_p=\sum_{t=1}^{L_p}(A_{L_p}\cdots A_{t+1})B_t .
+  U_p=\sum_{t=1}^{L_p}(A_{L_p}\cdots A_{t+1})B_t ,
 \]
-The empty product is $I_{D_k}$. The factors must appear in descending order because the $A_t$ need not commute.
+where the empty product is $I_{D_k}$ and non-commuting factors $A_t$ multiply in descending order.
 \end{proposition}
 
-We extract $P_p$ by starting from the identity and setting all values to zero. Starting from zero with the original values gives $U_p$. Appendix~\ref{app:extraction} describes the batched \texttt{float32} implementation.
-
-\noindent\textbf{Exact transport within a layer does not make the whole model exact.}
-At layer~0, a seam of $w\geq 3$ tokens restores the convolution history, making the map exact. Higher layers use projections frozen under $S_{\mathrm{sys}}$ during compilation. Their true inputs depend on $S_{\mathrm{in}}$. Live recomputation restores interlayer coupling given the incoming approximate cache, but it cannot recover omitted history.
-
-\noindent\textbf{Gate \#1 failed despite passing every KL check.}
-All hybrid cases exceeded the internal plan's layer-0 relative $L_2$ tolerance of $0.001$. The 4B model also missed both $10/10$ exact-string targets, for a single document and for full refresh. All KL values passed the $0.01$-nat threshold. We treat this \texttt{bfloat16} check as exploratory. Table~\ref{tab:gate1} reports the results, and Appendix~\ref{app:extraction} covers the CPU tests.
+Running the recurrence from $S_0{=}I$ with $v{\equiv}0$ extracts $P_p$; running from $S_0{=}0$ with true $v$ extracts $U_p$. A seam of $w\geq 3$ tokens restores the convolution buffer, making transport exact at layer~0, whereas upper layers reuse projections compiled under the system-prefix state $S_{\mathrm{sys}}$. In our exploratory numerical check (Appendix~\ref{app:gate1}, Table~\ref{tab:gate1}), all hybrid cases passed the $0.01$-nat KL gate while exceeding the internal $0.001$ layer-0 relative $L_2$ tolerance in \texttt{bfloat16}; CPU unit tests verify the \texttt{float64} recurrence to $<10^{-11}$ and our batched \texttt{float32} extractor to $<10^{-5}$ (Appendix~\ref{app:extraction}).
 
 \subsection{Propagator Compression and Total Cache Storage}
+\label{sec:ledger}
 
-\textbf{On 9B, a $\storNineBPoolActiveCompX\times$ reduction in active recurrent storage becomes $\storNineBPoolFullCompX\times$ for the full passage cache.}
-We first measure the propagator alone, then count all recurrent states and the attention KV shared by both designs.
+\textbf{On 9B passage caches, a $\storNineBPoolActiveCompX\times$ cut in active recurrent storage yields only $\storNineBPoolFullCompX\times$ total logical savings.}
+On 200 2WikiMultihopQA passages ($\specFourBPageN$ full 256-token pages and $\specFourBTailN$ passage tails after 8-token seams), $\specFourBPagePrunedPct\%$--$\specNineBPagePrunedPct\%$ of head--page pairs and $\specFourBTailPrunedPct\%$--$\specNineBTailPrunedPct\%$ of head--tail pairs fall below $\|P_h\|_F/\sqrt{128}<0.01$ (Figure~\ref{fig:diag_spec}b). Those spans skip residual factors while retaining their \texttt{fp16} scalar trace shift $\gamma_h=\mathrm{tr}(P_h)/128$. On active heads, ideal \texttt{float32} trace shifts remove about $95\%$ of page energy, and optimal rank-16 SVD captures $\specFourBPageSvdSixteenPct\%$--$\specNineBPageSvdSixteenPct\%$ of residual page energy ($\specFourBTailSvdSixteenPctExact\%$--$\specNineBTailSvdSixteenPct\%$ on tails). Our deployed low-rank \texttt{int8} map rounds $\gamma_h$ to \texttt{fp16}, approximates $P_h-\gamma_h I$ via two randomized subspace iterations \citep{halko2011finding}, quantizes $U_p, L_h, R_h$ per row to \texttt{int8}, and evaluates in \texttt{float32}.
 
-\noindent\textbf{We hold token selection fixed within each granularity.}
-In \texttt{Exp1}, \texttt{Page-LR16} compresses maps for 256-token pages. \texttt{HYPIC-LR16} compresses passage tails after an eight-token seam. Both use rank-16 \texttt{int8} factors. For the spectrum analysis we reached our target of 200 original passages of at least 64 tokens in 2WikiMultihopQA, before sampling HotpotQA. They yield $\specFourBPageN$ full pages and $\specFourBTailN$ tails, of which 198 retain at least 64 tokens.
-
-\noindent\textbf{We store only a scalar for about half the head--span pairs in $P$.}
-We skip the residual factors when $\|P_h\|_F/\sqrt{128}<0.01$. On pages, $\specFourBPagePrunedPct\%$ of head--span pairs on 4B and $\specNineBPagePrunedPct\%$ on 9B fall below this threshold. On tails the shares are $\specFourBTailPrunedPct\%$ and $\specNineBTailPrunedPct\%$, respectively. The decision varies by span. Every head still stores and applies its \texttt{fp16} scalar $\gamma_h=\mathrm{tr}(P_h)/128$.
-
-\noindent\textbf{Rank 16 captures most of the remaining energy under ideal arithmetic.}
-On the first 50 passages, subtracting $\gamma_h I_{128}$ removes about $95\%$ of page energy in \texttt{float32}. An optimal rank-16 singular value decomposition captures $\specFourBPageSvdSixteenPct\%$ of residual energy on 4B pages and $\specNineBPageSvdSixteenPct\%$ on 9B pages. Tail values are $\specFourBTailSvdSixteenPctExact\%$ and $\specNineBTailSvdSixteenPct\%$. These ideal energy bounds imply no guarantee for KL or answer quality.
-
-In the deployed approximation, we round $\gamma_h$ to \texttt{fp16} before subtraction. We approximate the remaining matrix by $L_h R_h$ using two seeded randomized subspace iterations \citep{halko2011finding}. We quantize the rows of $U_p$, $L_h$, and $R_h$ to \texttt{int8} and evaluate the map in \texttt{float32}. Appendix~\ref{app:notes} gives the spectrum, rounding and factorization details.
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig2_v2_compression_tradeoff.pdf}
+  \caption{\textbf{Additive states dominate compressed pages, and arbitrary-order exit states dominate passage caches.} (a) Mean KL vs.\ each granularity's dense reference across all 11 compatible compression-sweep modes ($40$ 2Wiki queries, $295{,}888$ tokens; parentheses show active recurrent MiB/1k). (b) 9B logical recurrent storage for rank-16 pages and passage caches, separating quantized $U$, \texttt{Conv1d}, $P$, and precomputed \texttt{bfloat16} exit states $S$. The dotted line marks $31.25$~MiB/1k of attention KV.}
+  \label{fig:comp}
+\end{figure}
 
 \begin{table}[t]
   \centering
-  \caption{\textbf{Higher rank does not always reduce KL.} The 11 compatible \texttt{Exp1} modes cover $40$ 2Wiki queries, $397$ passages, $1{,}356$ pages and $295{,}888$ document tokens on \expOneGpu{}. Page modes share a dense \texttt{fp32} mask. Tails use eight-token seams. Compare \texttt{KL\_ref} only within each granularity, which has its own dense reference. \texttt{KL\_full} uses \texttt{Full-Prefill}. State counts $U$ and \texttt{Conv1d} but omits \texttt{fp32} exits costing $+\compExpOneFixedSFpThirtyTwo$~MiB/1k for fixed order or $+\compExpOneArbSFpThirtyTwo$ for arbitrary order. Table~\ref{tab:ledger} uses \texttt{bf16} exits. Appendix~\ref{app:protocol} explains the withdrawn exit-overwrite row.}
+  \caption{\textbf{Counting per-passage exit states and attention KV cuts 9B passage compression from $\storNineBPoolActiveCompX\times$ to $\storNineBPoolFullCompX\times$.} Logical storage in MiB/1k tokens across $2{,}205{,}800$ document tokens ($60$ questions/split in the QA run). Active transport counts $U$, \texttt{Conv1d}, and $P$. A $24$~MiB \texttt{bfloat16} exit adds $1.48$--$3.33$ for a fixed first passage, or $14.97$--$33.16$ ($\storNineBPoolAllSTokWgt$ pooled) to accept any passage first without replay. Both designs share $31.25$~MiB/1k of attention KV, leaving $\storNineBPoolFullSavePct\%$ total savings.}
+  \label{tab:ledger}
+  \scriptsize
+  \setlength{\tabcolsep}{1.7pt}
+  \begin{tabular}{@{}lcccccc@{}}
+    \toprule
+    \textbf{Dataset (9B QA Run)} & \textbf{Rank-16 Act.} & \textbf{+Fix $S$} & \textbf{+Arb.\ $S$} & \textbf{Rank-16+Arb} & \textbf{Dense Act.} & \textbf{Dense+Arb} \\
+     & ($U{+}\text{conv}{+}P$) & \textbf{(Fix Tot.)} & \textbf{(All Pass.)} & \textbf{GDN (+KV)} & ($U{+}\text{conv}{+}P$) & \textbf{GDN (+KV)} \\
+    \midrule
+    HotpotQA ($803.1\text{k}$, $501$p) & $\qaNineBHotpotHypLrGdn$ & $+\storNineBHotpotFixedS$ ($\storNineBHotpotHypLrFixedTot$) & $+\storNineBHotpotArbS$ & $\storNineBHotpotHypLrArbTot$ ($55.61$) & $\qaNineBHotpotHypDenseGdn$ & $\storNineBHotpotHypDenseArbTot$ ($77.10$) \\
+    2WikiMQA ($432.1\text{k}$, $597$p) & $\qaNineBTwoWikiHypLrGdn$ & $+\storNineBTwoWikiFixedS$ ($\storNineBTwoWikiHypLrFixedTot$) & $+\storNineBTwoWikiArbS$ & $\storNineBTwoWikiHypLrArbTot$ ($85.42$) & $\qaNineBTwoWikiHypDenseGdn$ & $\storNineBTwoWikiHypDenseArbTot$ ($132.58$) \\
+    MuSiQue ($970.7\text{k}$, $657$p)  & $\qaNineBMusiqueHypLrGdn$ & $+\storNineBMusiqueFixedS$ ($\storNineBMusiqueHypLrFixedTot$) & $+\storNineBMusiqueArbS$ & $\storNineBMusiqueHypLrArbTot$ ($57.71$) & $\qaNineBMusiqueHypDenseGdn$ & $\storNineBMusiqueHypDenseArbTot$ ($80.99$) \\
+    \midrule
+    \textbf{Pooled} ($2.21\text{M}$ tok) & $\storNineBPoolHypLrTokWgt$ & --- & $+\storNineBPoolAllSTokWgt$ & $\storNineBPoolHypLrArbGdn$ ($\storNineBPoolHypLrFullTot$) & $\storNineBPoolHypDenseTokWgt$ & $\storNineBPoolHypDenseArbGdn$ ($\storNineBPoolHypDenseFullTot$) \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\textbf{Two distinct bottlenecks cap total savings.}
+First, on 256-token pages (Figure~\ref{fig:comp}a; full 11-mode table in Table~\ref{tab:comp}), rank-16 \texttt{int8} factorization shrinks $P$ by $\compNineBPgOpCompX\times$--$\compFourBPgOpCompX\times$ ($\compNineBHypOpCompX\times$--$\compFourBHypOpCompX\times$ on tails). Yet on 9B low-rank pages ($\compNineBPgLrSixteenGdn$~MiB/1k active recurrent storage), quantized $U$ and \texttt{Conv1d} consume $\compNineBPgStPct\%$, leaving $P$ at just $\compNineBPgLrSixteenOp$~MiB/1k. Moreover, higher rank does not strictly reduce KL: rank-8 tails beat rank-16 tails on mean KL to dense reference on both models, and on 4B pages scalar-only quantization beats dense transport on KL to full prefill (we also withdrew one incompatible exit-overwrite row from the compression sweep; Appendix~\ref{app:protocol}).
+
+Second, on passage-level caches, every approximate hybrid method splices in the first passage $d_0$ at its compiled offset and installs its full $24.0$~MiB \texttt{bfloat16} exit state $S$. Supporting arbitrary passage order without replaying $d_0$ requires precomputing and storing every passage's exit state (Figure~\ref{fig:comp}b, Table~\ref{tab:ledger}). On 9B, switching from dense to low-rank passage transport cuts active recurrent storage $\storNineBPoolActiveCompX\times$ ($\storNineBPoolHypDenseTokWgt \to \storNineBPoolHypLrTokWgt$~MiB/1k), but charging both designs identically for all exits ($+\storNineBPoolAllSTokWgt$) and shared attention KV ($+31.25$) reduces total logical storage from $\storNineBPoolHypDenseFullTot$ to $\storNineBPoolHypLrFullTot$~MiB/1k---a $\storNineBPoolFullCompX\times$ ratio ($\storNineBPoolFullSavePct\%$ saving). Overwrite controls already count all exits and buffers; Table~\ref{tab:ledger} reports logical bytes and excludes system prompts, decode KV, peak device RAM, and $\approx 0.15$~MiB/1k of page centroids.
+
+\section{Cache-Substitution Diagnostics and Reuse Methods}
+\label{sec:diag}
+
+\textbf{Disrupting either recurrent history or cross-passage attention KV lowers average F1 on both hybrids.}
+We first test sensitivity to each cache component on $N{=}50$ permuted questions per LongBench split ($300$ hybrid cases on \expOneGpu{}), then summarize the reuse methods evaluated in Section~\ref{sec:eval}.
+
+\subsection{Cache-Substitution Diagnostics}
+
+Starting from the cached system prefix, \emph{recurrent-state reset} restores all 24 GDN states and convolution buffers to $S_{\mathrm{sys}}$ before each passage $d_j$ ($j\ge 1$) while keeping sequential attention across earlier KV. Conversely, \emph{isolated-KV substitution} runs all passages together with unrestricted attention, retains the final GDN and convolution states, and replaces every passage's KV (including $d_0$) with independently compiled, RoPE-shifted KV before the question. Because isolated-KV substitution applies no block mask during encoding, these diagnostics cannot cleanly separate independent effects or sum their drops.
+
+\begin{table}[t]
+  \centering
+  \caption{\textbf{Both cache interventions lower average F1 on each hybrid ($N{=}\causFourBHotpotN$/split on \expOneGpu{}).} Recurrent reset drops $15.6$--$20.7$ F1 on 4B and $9.3$--$25.0$ on 9B (9B MuSiQue $95\%$ CI includes zero, $[\causNineBMusiqueResetGdnDiffLo,\causNineBMusiqueResetGdnDiffHi]$). Isolated-KV substitution drops $15.2$--$24.1$ on 4B and $14.3$--$30.4$ on 9B. First-token KL spans $0.91$--$1.84$~nats.}
+  \label{tab:diag}
+  \scriptsize
+  \setlength{\tabcolsep}{3.0pt}
+  \begin{tabular}{@{}llccccc@{}}
+    \toprule
+    \textbf{Model} & \textbf{Dataset} & \textbf{Full F1} & \textbf{Reset F1 ($\Delta$)} & \textbf{Reset KL} & \textbf{IsoKV F1 ($\Delta$)} & \textbf{IsoKV KL} \\
+    \midrule
+    Qwen3.5-4B & HotpotQA & $\causFourBHotpotFullFOne$  & $\causFourBHotpotResetGdnFOne$ ($\causFourBHotpotResetGdnDiff$)   & $\causFourBHotpotResetGdnKl$  & $\causFourBHotpotBlockAttnFOne$ ($\causFourBHotpotBlockAttnDiff$)   & $\causFourBHotpotBlockAttnKl$ \\
+    Qwen3.5-4B & 2WikiMQA & $\causFourBTwoWikiFullFOne$ & $\causFourBTwoWikiResetGdnFOne$ ($\causFourBTwoWikiResetGdnDiff$) & $\causFourBTwoWikiResetGdnKl$ & $\causFourBTwoWikiBlockAttnFOne$ ($\causFourBTwoWikiBlockAttnDiff$) & $\causFourBTwoWikiBlockAttnKl$ \\
+    Qwen3.5-4B & MuSiQue  & $\causFourBMusiqueFullFOne$ & $\causFourBMusiqueResetGdnFOne$ ($\causFourBMusiqueResetGdnDiff$) & $\causFourBMusiqueResetGdnKl$ & $\causFourBMusiqueBlockAttnFOne$ ($\causFourBMusiqueBlockAttnDiff$) & $\causFourBMusiqueBlockAttnKl$ \\
+    \midrule
+    Qwen3.5-9B & HotpotQA & $\causNineBHotpotFullFOne$  & $\causNineBHotpotResetGdnFOne$ ($\causNineBHotpotResetGdnDiff$)   & $\causNineBHotpotResetGdnKl$  & $\causNineBHotpotBlockAttnFOne$ ($\causNineBHotpotBlockAttnDiff$)   & $\causNineBHotpotBlockAttnKl$ \\
+    Qwen3.5-9B & 2WikiMQA & $\causNineBTwoWikiFullFOne$ & $\causNineBTwoWikiResetGdnFOne$ ($\causNineBTwoWikiResetGdnDiff$) & $\causNineBTwoWikiResetGdnKl$ & $\causNineBTwoWikiBlockAttnFOne$ ($\causNineBTwoWikiBlockAttnDiff$) & $\causNineBTwoWikiBlockAttnKl$ \\
+    Qwen3.5-9B & MuSiQue  & $\causNineBMusiqueFullFOne$ & $\causNineBMusiqueResetGdnFOne$ ($\causNineBMusiqueResetGdnDiff$) & $\causNineBMusiqueResetGdnKl$ & $\causNineBMusiqueBlockAttnFOne$ ($\causNineBMusiqueBlockAttnDiff$) & $\causNineBMusiqueBlockAttnKl$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig1_v2_causal_and_spectrum.pdf}
+  \caption{\textbf{Both interventions reduce F1 (a), and roughly half of head--span pairs fall below the residual pruning threshold across layers (b).} Panel~a plots $95\%$ bootstrap intervals ($N{=}50$/split). Panel~b tracks active head--span pairs ($\|P_h\|_F/\sqrt{128}\ge 0.01$) across 768 heads on 200 2Wiki passages ($\specFourBPageN$ pages, $\specFourBTailN$ tails; $\specNineBPagePrunedPct\%$--$\specFourBTailPrunedPct\%$ skip residual factors while keeping \texttt{fp16} $\gamma$).}
+  \label{fig:diag_spec}
+\end{figure}
+
+Table~\ref{tab:diag} and Figure~\ref{fig:diag_spec}a confirm substantial F1 losses under both interventions across all three splits, peaking on 2WikiMultihopQA ($\causNineBTwoWikiResetGdnDiff$ for reset and $\causNineBTwoWikiBlockAttnDiff$ for isolated-KV substitution on 9B).
+
+\subsection{Cache Reuse Methods and Refresh Budgets}
+\label{sec:budgets}
+
+All methods share one PyTorch engine; Table~\ref{tab:crosswalk} in Appendix~\ref{app:gate1} maps plain names to code identifiers. \textbf{Full prefill} processes the entire prompt at once, and \textbf{exact prefix} reuses only the system prompt plus $d_0$ (a guaranteed hit that does not test Marconi's eviction policy). Our local \textbf{overwrite control} recomputes up to 32 leading seam tokens per relocated passage for KV, then overwrites the recurrent state with the isolated passage's cached exit whenever a tail remains (unlike published LinearKV Algorithm~1 \citep{liu2026linearkv}, which initializes once and retains updates across selected tokens; we also test zero-seam overwrite). \textbf{Dense transport} and \textbf{low-rank transport} instead propagate the seam's live state through the passage tail using dense \texttt{bfloat16} or rank-16 \texttt{int8} affine maps (32-token seams, vs.\ HYPIC's default of 8).
+
+For interior refresh, \textbf{15\% and 25\% page refresh} project the formatted question suffix through the first full-attention layer and rank relocated 256-token pages by cosine similarity to cached key centroids, recomputing top pages live while applying low-rank transport to skipped pages (we also test 15\% page refresh without transport, setting $P{=}0$, and zero-refresh transport). Prompt framing accounts for $\sufNonQHybPct\%$ of the median hybrid suffix ($\sufNonQPurePct\%$ on the Transformer), so scoring mixes question semantics with framing. \textbf{Entry-probe refresh} (15\%) ranks relocated pages by the $L_1$ change in the final attention layer's value vector when probing each page's first token against $d_0$ (a page-level proxy distinct from CacheBlend's token-level selection). Because budgets are defined as $15\%$ or $25\%$ of \emph{all} document tokens and always admit the top page, mean refresh covers $\qaNineBQsFifteenRelocMeanPct\%$--$\qaFourBQsTwentyFiveRelocMeanPct\%$ of relocated tokens; on 9B, 25\% page refresh recomputes $\qaNineBQsTwentyFiveTotTokVsSeamX\times$ as many total live tokens ($\qaNineBQsTwentyFiveMeanFracVsSeamX\times$ mean per-question fraction) as 32-token seams. On the pure Transformer control we compare zero refresh, a 32-token seam, a 15\% wide seam (leading 15\% per relocated passage), 15\% entry-probe refresh, and 15\%/25\% page refresh.
+
+\section{End-to-End Multi-Hop QA on Shuffled LongBench}
+\label{sec:eval}
+
+\textbf{Passage transport beats overwrite on 4B, while 25\% page refresh helps most on 9B without significantly beating dense transport.}
+In our QA run on \expTwoGpu{}, we evaluate $N{=}\qaFourBHotpotN$ questions per split ($\qaFourBPoolN$ per model, $540$ cases) after stripping ordinal headers and shuffling passages once per question (seeds $2028$/$2026$/$2027$). We decode greedily with a custom extractive prompt, thinking off, and \texttt{max\_new\_tokens=24}. We pool four-decimal JSONL rows (exact full-precision rescoring leaves all displayed means unchanged) and run exploratory paired sign-flip tests ($10{,}000$ Monte Carlo draws, Holm--Bonferroni adjusted \citep{holm1979simple} over 12 contrasts per hybrid and four for the Transformer, plus exact sign-flip sensitivity checks in Table~\ref{tab:pooled_stats}). Table~\ref{tab:exp2_main} reports the core methods; Tables~\ref{tab:exp2_full}--\ref{tab:exp2_pure} in Appendix~\ref{app:exp2} give all 31 rows, agreement F1, exact tests, and per-split intervals.
+
+\begin{table}[t]
+  \centering
+  \caption{\textbf{Core pooled LongBench QA results ($N{=}180$/model, $60$/split, \texttt{bfloat16} on \expTwoGpu{}).} Full prefill leads every checkpoint. On 4B, passage transport leads overwrite; on 9B, 25\% page refresh leads overwrite and low-rank transport but not dense transport significantly. Refr.\ is mean percent of all document tokens recomputed; KL is first-token KL vs.\ full prefill. Table~\ref{tab:exp2_full} reports all 31 rows, agreement F1, and storage.}
+  \label{tab:exp2_main}
+  \scriptsize
+  \setlength{\tabcolsep}{3.6pt}
+  \begin{tabular}{@{}lcccccc@{}}
+    \toprule
+    \textbf{Model / Method} & \textbf{Hotpot} & \textbf{2Wiki} & \textbf{MuSiQue} & \textbf{Pool F1} & \textbf{KL} & \textbf{Refr.} \\
+    \midrule
+    \multicolumn{7}{@{}l}{\textit{Qwen3.5-4B Hybrid (24 GDN + 8 attn, $31.25$~MiB/1k KV)}} \\
+    Full prefill           & $\qaFourBHotpotFullFOne$          & $\qaFourBTwoWikiFullFOne$          & $\qaFourBMusiqueFullFOne$          & $\qaFourBPoolFullFOne$          & $\qaFourBPoolFullKl$          & $\qaFourBPoolFullRecomp\%$ \\
+    Overwrite control      & $\qaFourBHotpotLinKvSeamFOne$     & $\qaFourBTwoWikiLinKvSeamFOne$     & $\qaFourBMusiqueLinKvSeamFOne$     & $\qaFourBPoolLinKvSeamFOne$     & $\qaFourBPoolLinKvSeamKl$     & $\qaFourBPoolLinKvSeamRecomp\%$ \\
+    Dense transport        & $\qaFourBHotpotHypDenseFOne$      & $\qaFourBTwoWikiHypDenseFOne$      & $\qaFourBMusiqueHypDenseFOne$      & $\qaFourBPoolHypDenseFOne$      & $\qaFourBPoolHypDenseKl$      & $\qaFourBPoolHypDenseRecomp\%$ \\
+    Low-rank transport     & $\qaFourBHotpotHypLrFOne$         & $\qaFourBTwoWikiHypLrFOne$         & $\qaFourBMusiqueHypLrFOne$         & $\qaFourBPoolHypLrFOne$         & $\qaFourBPoolHypLrKl$         & $\qaFourBPoolHypLrRecomp\%$ \\
+    25\% page refresh      & $\qaFourBHotpotQsGdnTwentyFiveFOne$ & $\qaFourBTwoWikiQsGdnTwentyFiveFOne$ & $\qaFourBMusiqueQsGdnTwentyFiveFOne$ & $\qaFourBPoolQsGdnTwentyFiveFOne$ & $\qaFourBPoolQsGdnTwentyFiveKl$ & $\qaFourBPoolQsGdnTwentyFiveRecomp\%$ \\
+    \midrule
+    \multicolumn{7}{@{}l}{\textit{Qwen3.5-9B Hybrid (24 GDN + 8 attn, $31.25$~MiB/1k KV)}} \\
+    Full prefill           & $\qaNineBHotpotFullFOne$          & $\qaNineBTwoWikiFullFOne$          & $\qaNineBMusiqueFullFOne$          & $\qaNineBPoolFullFOne$          & $\qaNineBPoolFullKl$          & $\qaNineBPoolFullRecomp\%$ \\
+    Overwrite control      & $\qaNineBHotpotLinKvSeamFOne$     & $\qaNineBTwoWikiLinKvSeamFOne$     & $\qaNineBMusiqueLinKvSeamFOne$     & $\qaNineBPoolLinKvSeamFOne$     & $\qaNineBPoolLinKvSeamKl$     & $\qaNineBPoolLinKvSeamRecomp\%$ \\
+    Dense transport        & $\qaNineBHotpotHypDenseFOne$      & $\qaNineBTwoWikiHypDenseFOne$      & $\qaNineBMusiqueHypDenseFOne$      & $\qaNineBPoolHypDenseFOne$      & $\qaNineBPoolHypDenseKl$      & $\qaNineBPoolHypDenseRecomp\%$ \\
+    Low-rank transport     & $\qaNineBHotpotHypLrFOne$         & $\qaNineBTwoWikiHypLrFOne$         & $\qaNineBMusiqueHypLrFOne$         & $\qaNineBPoolHypLrFOne$         & $\qaNineBPoolHypLrKl$         & $\qaNineBPoolHypLrRecomp\%$ \\
+    25\% page refresh      & $\qaNineBHotpotQsGdnTwentyFiveFOne$ & $\qaNineBTwoWikiQsGdnTwentyFiveFOne$ & $\qaNineBMusiqueQsGdnTwentyFiveFOne$ & $\qaNineBPoolQsGdnTwentyFiveFOne$ & $\qaNineBPoolQsGdnTwentyFiveKl$ & $\qaNineBPoolQsGdnTwentyFiveRecomp\%$ \\
+    \midrule
+    \multicolumn{7}{@{}l}{\textit{Qwen3-4B Pure Transformer Control (36 attn, $140.625$~MiB/1k KV)}} \\
+    Full prefill           & $\qaPureFourBHotpotFullFOne$          & $\qaPureFourBTwoWikiFullFOne$          & $\qaPureFourBMusiqueFullFOne$          & $\qaPureFourBPoolFullFOne$          & $\qaPureFourBPoolFullKl$          & $\qaPureFourBPoolFullRecomp\%$ \\
+    32-token seam          & $\qaPureFourBHotpotEpicSeamFOne$      & $\qaPureFourBTwoWikiEpicSeamFOne$      & $\qaPureFourBMusiqueEpicSeamFOne$      & $\qaPureFourBPoolEpicSeamFOne$      & $\qaPureFourBPoolEpicSeamKl$      & $\qaPureFourBPoolEpicSeamRecomp\%$ \\
+    15\% wide seam         & $\qaPureFourBHotpotEpicWideFOne$      & $\qaPureFourBTwoWikiEpicWideFOne$      & $\qaPureFourBMusiqueEpicWideFOne$      & $\qaPureFourBPoolEpicWideFOne$      & $\qaPureFourBPoolEpicWideKl$      & $\qaPureFourBPoolEpicWideRecomp\%$ \\
+    25\% page refresh      & $\qaPureFourBHotpotQsPageTwentyFiveFOne$ & $\qaPureFourBTwoWikiQsPageTwentyFiveFOne$ & $\qaPureFourBMusiqueQsPageTwentyFiveFOne$ & $\qaPureFourBPoolQsPageTwentyFiveFOne$ & $\qaPureFourBPoolQsPageTwentyFiveKl$ & $\qaPureFourBPoolQsPageTwentyFiveRecomp\%$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig3_v2_longbench_pareto.pdf}
+  \caption{\textbf{End-to-end LongBench F1 across all three checkpoints ($N{=}60$/split, unquantized \texttt{bfloat16}).} Passage transport recovers the most F1 per recomputed token on 4B (a), while 25\% page refresh leads on 9B (b) and recovers $\qaNineBHotpotQsGdnTwentyFiveRecPct\%$ of full prefill on HotpotQA. On the pure Transformer control (c), 15\% wide seams lead overall while page refresh leads on MuSiQue.}
+  \label{fig:exp2}
+\end{figure}
+
+\textbf{1. Passage transport beats overwrite on 4B.}
+Dense transport gains $\qaFourBPoolHypVsLinKvDiffFOne$ pooled F1 (Holm $p\qaFourBPoolHypVsLinKvPHolmFOne$) and low-rank transport gains $\qaFourBPoolHypLrVsLinKvDiffFOne$ ($p\qaFourBPoolHypLrVsLinKvPHolmFOne$) over the overwrite control. The dense-vs.-low-rank difference is non-significant, though its confidence interval allows a $>4$-point loss for low-rank. On 4B, 25\% page refresh matches low-rank F1 with lower KL and clears significance over overwrite only under exact enumeration (Table~\ref{tab:pooled_stats}).
+
+\textbf{2. On 9B, 25\% page refresh beats overwrite and low-rank transport, but not dense transport significantly.}
+Relative to overwrite, 15\% page refresh gains $\qaNineBPoolQsVsLinKvDiffFOne$ F1 ($p\qaNineBPoolQsVsLinKvPHolmFOne$, though non-significant on individual splits) and 25\% page refresh gains $\qaNineBPoolQsTwentyFiveVsLinKvDiffFOne$ ($p\qaNineBPoolQsTwentyFiveVsLinKvPHolmFOne$). Against low-rank transport, 25\% refresh gains $\qaNineBPoolQsTwentyFiveVsHypLrDiffFOne$ F1 ($p\qaNineBPoolQsTwentyFiveVsHypLrPHolmFOne$) while recomputing $\qaNineBQsTwentyFiveTotTokVsSeamX\times$ as many live tokens (15\% refresh clears significance over low-rank only under exact enumeration). Neither budget significantly beats dense transport ($p\qaNineBPoolQsVsHypDensePHolmFOne$, $p\qaNineBPoolQsTwentyFiveVsHypDensePHolmFOne$), and 15\% page refresh yields no significant F1 gain over entry-probe refresh or 15\% refresh without transport (Appendix~\ref{app:stats}).
+
+\textbf{3. Wide seams lead the pure Transformer, and 2WikiMultihopQA drives most of the hybrid gap.}
+On Qwen3-4B, 15\% wide seams lead approximate methods ($\qaPureFourBPoolEpicWideFOne\%$ F1), improving agreement and KL over 15\% page refresh (pooled F1 inconclusive; ranking reverses on MuSiQue, $\qaPureFourBMusiqueQsPageFifteenFOne\%$ vs.\ $\qaPureFourBMusiqueEpicWideFOne\%$). On the hybrids, 25\% page refresh still trails full prefill by $\qaFourBPoolQsTwentyFiveVsFullDiffFOne$ F1 on 4B and $\qaNineBPoolQsTwentyFiveVsFullDiffFOne$ on 9B (Figure~\ref{fig:exp2}), with 2WikiMultihopQA accounting for $\qaFourBGapTwoWikiSharePct\%$ and $\qaNineBGapTwoWikiSharePct\%$ of those gaps, respectively (on 9B HotpotQA alone, 25\% refresh recovers $\qaNineBHotpotQsGdnTwentyFiveRecPct\%$).
+
+\section{Eager PyTorch Runtime Behavior}
+\label{sec:timing}
+
+\textbf{No timed method reduces latency at matched answer quality in eager PyTorch.}
+In our timing run on \expThreeGpu{}, we measure warm time-to-first-logits across $\expThreeNQueries$ HotpotQA queries ($\expThreeNRepeats$ randomized repeats, $75$ calls/method; Table~\ref{tab:timing}, Figure~\ref{fig:timing}). Even exact first-passage prefix reuse (skipping $\approx 11.2\%$ of tokens in one cached call) runs slower than single-call full prefill on all three checkpoints ($\tmPureFourBPrefixSpeedX\times$, $\tmFourBPrefixSpeedX\times$, $\tmNineBPrefixSpeedX\times$), and multi-span page refresh runs at $\tmFourBQsTwentyFiveSpeedX\times$--$\tmNineBQsFifteenSpeedX\times$. The only two faster medians---9B overwrite control ($\tmNineBLinKvSeamSpeedX\times$) and 9B low-rank transport ($\tmNineBHypLrSpeedX\times$)---both worsen 95th-percentile latency ($\tmNineBFullPnfMs \to \tmNineBLinKvSeamPnfMs / \tmNineBHypLrPnfMs$~ms) while losing $\qaNineBSubTwentyFiveExitDrop$ and $\qaNineBSubTwentyFiveLrDrop$ F1 on the reconstructed $N{=}25$ subset ($16.2$ and $17.6$ on all $60$; offline operator compilation also takes $2.2\times$--$3.3\times$ longer than KV+exits). Because we lack CUDA kernel profiler traces, we cannot separate eager HuggingFace cache/loop overhead from algorithmic cost; serving speedups require testing on fused paged-attention and linear-attention engines (Appendix~\ref{app:timing}).
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig4_v2_timing_scatter.pdf}
+  \caption{\textbf{No timed method reaches the faster-and-matched quadrant (shaded green) in eager PyTorch on H100.} Each panel plots eager median speedup vs.\ HotpotQA F1 recovery reconstructed from QA-run indices $1$--$25$ (timing logs omit IDs/predictions). Red stars mark full prefill ($1.0\times$, $100\%$); hollow markers denote exact first-passage prefix hits. Only 9B overwrite and low-rank transport exceed $1.0\times$ median speed, at a sharp F1 loss and slower p95.}
+  \label{fig:timing}
+\end{figure}
+
+\begin{table}[t]
+  \centering
+  \caption{\textbf{Eager H100 time-to-first-logits across $75$ calls ($\expThreeNQueries$ HotpotQA queries $\times \expThreeNRepeats$ repeats).} Median lengths are \tmPureFourBMedDocTok{} tokens (Qwen3-4B) and \tmFourBMedDocTok{} (hybrids). Idealized break-even $N^* = T_{\mathrm{compile}} / (T_{\mathrm{full}} - T_{\mathrm{link}})$ applies only to positive median savings; Appendix~\ref{app:timing} lists offline compile times.}
+  \label{tab:timing}
+  \scriptsize
+  \setlength{\tabcolsep}{3.6pt}
+  \begin{tabular}{@{}llcccc@{}}
+    \toprule
+    \textbf{Model} & \textbf{Method} & \textbf{Med (ms)} & \textbf{p95 (ms)} & \textbf{Speedup} & \textbf{Ideal $N^*$} \\
+    \midrule
+    Qwen3-4B   & Full prefill        & $\tmPureFourBFullMedMs$         & $\tmPureFourBFullPnfMs$         & $\tmPureFourBFullSpeedX\times$         & --- \\
+    Qwen3-4B   & Exact prefix        & $\tmPureFourBPrefixMedMs$       & $\tmPureFourBPrefixPnfMs$       & $\tmPureFourBPrefixSpeedX\times$       & --- \\
+    Qwen3-4B   & 32-token seam       & $\tmPureFourBEpicSeamMedMs$     & $\tmPureFourBEpicSeamPnfMs$     & $\tmPureFourBEpicSeamSpeedX\times$     & $\tmPureFourBEpicSeamNStar$ \\
+    Qwen3-4B   & 15\% / 25\% refresh & $\tmPureFourBQsFifteenMedMs$ / $\tmPureFourBQsTwentyFiveMedMs$ & $\tmPureFourBQsFifteenPnfMs$ / $\tmPureFourBQsTwentyFivePnfMs$ & $\tmPureFourBQsFifteenSpeedX\times$ / $\tmPureFourBQsTwentyFiveSpeedX\times$ & $\tmPureFourBQsFifteenNStar$ / $\tmPureFourBQsTwentyFiveNStar$ \\
+    \midrule
+    Qwen3.5-4B & Full prefill        & $\tmFourBFullMedMs$             & $\tmFourBFullPnfMs$             & $\tmFourBFullSpeedX\times$             & --- \\
+    Qwen3.5-4B & Exact prefix        & $\tmFourBPrefixMedMs$           & $\tmFourBPrefixPnfMs$           & $\tmFourBPrefixSpeedX\times$           & --- \\
+    Qwen3.5-4B & Overwrite control   & $\tmFourBLinKvSeamMedMs$        & $\tmFourBLinKvSeamPnfMs$        & $\tmFourBLinKvSeamSpeedX\times$        & $\tmFourBLinKvSeamNStar$ \\
+    Qwen3.5-4B & Low-rank transport  & $\tmFourBHypLrMedMs$            & $\tmFourBHypLrPnfMs$            & $\tmFourBHypLrSpeedX\times$            & $\tmFourBHypLrNStar$ \\
+    Qwen3.5-4B & 15\% / 25\% refresh & $\tmFourBQsFifteenMedMs$ / $\tmFourBQsTwentyFiveMedMs$ & $\tmFourBQsFifteenPnfMs$ / $\tmFourBQsTwentyFivePnfMs$ & $\tmFourBQsFifteenSpeedX\times$ / $\tmFourBQsTwentyFiveSpeedX\times$ & $\tmFourBQsFifteenNStar$ / $\tmFourBQsTwentyFiveNStar$ \\
+    \midrule
+    Qwen3.5-9B & Full prefill        & $\tmNineBFullMedMs$             & $\tmNineBFullPnfMs$             & $\tmNineBFullSpeedX\times$             & --- \\
+    Qwen3.5-9B & Exact prefix        & $\tmNineBPrefixMedMs$           & $\tmNineBPrefixPnfMs$           & $\tmNineBPrefixSpeedX\times$           & --- \\
+    Qwen3.5-9B & Overwrite control   & $\tmNineBLinKvSeamMedMs$        & $\tmNineBLinKvSeamPnfMs$        & $\tmNineBLinKvSeamSpeedX\times$        & $\tmNineBLinKvSeamNStar$ \\
+    Qwen3.5-9B & Low-rank transport  & $\tmNineBHypLrMedMs$            & $\tmNineBHypLrPnfMs$            & $\tmNineBHypLrSpeedX\times$            & $\tmNineBHypLrNStar$ \\
+    Qwen3.5-9B & 15\% / 25\% refresh & $\tmNineBQsFifteenMedMs$ / $\tmNineBQsTwentyFiveMedMs$ & $\tmNineBQsFifteenPnfMs$ / $\tmNineBQsTwentyFivePnfMs$ & $\tmNineBQsFifteenSpeedX\times$ / $\tmNineBQsTwentyFiveSpeedX\times$ & $\tmNineBQsFifteenNStar$ / $\tmNineBQsTwentyFiveNStar$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\section{Related Work}
+\label{sec:related}
+
+Exact-prefix servers manage KV via paging in vLLM \citep{kwon2023pagedattention}, radix trees in SGLang \citep{zheng2024sglang}, and hybrid-aware admission in Marconi \citep{pan2025marconi}. For position-independent Transformer caching, TurboRAG \citep{lu2024turborag}, Block-Attention \citep{ma2024blockattention}, and KVLink \citep{yang2025kvlink} adapt training or linking tokens, while EPIC \citep{hu2025epic}, CacheBlend \citep{yao2025cacheblend}, FusionRAG \citep{wang2026fusionrag}, and ProphetKV \citep{wang2026prophetkv} selectively recompute boundary or high-deviation tokens. For hybrid models, HYPIC \citep{liu2026hypic} composes affine maps after a seam, whereas LinearKV \citep{liu2026linearkv} initializes once from a cached state and preserves updates across selected tokens; we claim no priority for affine transport and do not refute LinearKV, instead quantifying the storage floor of $U$ and exit states. Finally, multi-tenant KV side channels \citep{wu2025promptpeek,chu2025safekv,addagada2026kvgov} motivate capability-scoped cache isolation, which we implement in code but do not evaluate empirically.
+
+\section{Conclusion and Limitations}
+\label{sec:conclusion}
+
+Compressing hybrid recurrent transition maps hits a hard storage floor: once quantized additive states $U$, convolution buffers, attention KV, and per-passage exit states are accounted for, a $\storNineBPoolActiveCompX\times$ reduction in active 9B recurrent storage shrinks to $\storNineBPoolFullCompX\times$ in total logical memory.
+On shuffled multi-hop QA, passage transport beats our overwrite control on Qwen3.5-4B, while 25\% page refresh helps most on Qwen3.5-9B without significantly beating dense transport; full prefill still leads, with 2WikiMultihopQA driving $\qaNineBGapTwoWikiSharePct\%$--$\qaFourBGapTwoWikiSharePct\%$ of the remaining gap.
+In eager PyTorch on H100, framework overhead hides any matched-quality speedup even for exact first-passage prefix reuse.
+Future hybrid context caches should therefore focus compression on additive states $U$ and selective exit caching or replay of $d_0$, rather than shrinking the transition map $P$ alone.
+
+\paragraph{Limitations.}
+(1) Isolated-KV substitution uses no block mask, and our overwrite control differs from published LinearKV Algorithm~1; future work should cross masking and resets in a $2{\times}2$ design and test LinearKV directly.
+(2) Our exploratory numerical check missed its $0.001$ layer-0 $L_2$ and 4B exact-string targets, and one compression-sweep overwrite row was withdrawn for a source-to-log dtype mismatch (Appendix~\ref{app:protocol}).
+(3) We evaluate one hybrid family (Qwen3.5) across $180$ questions per model with a custom prompt whose framing occupies $\sufNonQHybPct\%$ of the median suffix.
+(4) The timing run reports eager medians and p95 without per-trial traces, peak memory, or CUDA profiles; true serving speedups must be tested on fused paged-attention and \texttt{flash-linear-attention} runtimes.
+
+\bibliography{references}
+\bibliographystyle{iclr2027_conference}
+
+\clearpage
+\appendix
+
+\section{Numerical Check, Full Compression Sweep, and Method Crosswalk}
+\label{app:gate1}
+
+\textbf{Table~\ref{tab:crosswalk} maps the plain-English names used in the main text to the code identifiers used in the appendix tables and repository logs.}
+Table~\ref{tab:gate1} reports the exploratory \texttt{bfloat16} Gate~\#1 check (\nolinkurl{gate1_h100_bf16.json} and \nolinkurl{exp1_v2_h100_bf16.json}), where all hybrid cases exceeded the $0.001$ layer-0 relative $L_2$ target and 4B missed both $10/10$ string targets despite passing every $0.01$-nat KL check. A separate preliminary $N{=}5$ H100 Qwen3.5-4B log gave $3/5$ single-document matches, $5/5$ refresh-1.0 matches, and $5/5$ layer-0 failures $\ge 0.001$ (max $0.0043$) and is not pooled. Table~\ref{tab:comp} gives all 11 source-compatible \texttt{Exp1} compression modes.
+
+\begin{table}[!ht]
+  \centering
+  \caption{\textbf{Crosswalk between plain-English main-text names and repository/appendix code identifiers.}}
+  \label{tab:crosswalk}
+  \scriptsize
+  \setlength{\tabcolsep}{4.0pt}
+  \begin{tabular}{@{}ll@{}}
+    \toprule
+    \textbf{Main-text name} & \textbf{Code / Appendix identifier} \\
+    \midrule
+    Diagnostics / compression sweep & \texttt{Exp1} \\
+    QA run / Timing run & \texttt{Exp2} / \texttt{Exp3} \\
+    Full prefill / Exact prefix & \texttt{Full-Prefill} / \texttt{Prefix-Only ($d_0$)} \\
+    Recurrent-state reset / Isolated-KV substitution & \texttt{ResetGDN} / \texttt{IsolatedKV-Splice} \\
+    Zero-seam overwrite / Overwrite control & \texttt{Exit-Overwrite ($w{=}0$)} / \texttt{Exit-Overwrite+Seam (32)} \\
+    Dense transport / Low-rank transport & \texttt{HYPIC-Dense ($w{=}32$)} / \texttt{HYPIC-LowRank16 ($w{=}32$)} \\
+    15\% / 25\% page refresh (hybrid) & \texttt{QuerySelect-GDN (15\% / 25\%)} (\texttt{Q15} / \texttt{Q25}) \\
+    15\% page refresh without transport & \texttt{QuerySelect-NoGDN (15\%)} \\
+    Entry-probe refresh (with / without transport) & \texttt{EntryProbe-GDN} / \texttt{EntryProbe-NoGDN (15\%)} \\
+    Zero-refresh transport & \texttt{Zero-Refresh (lr16)} \\
+    Low-rank page map / Scalar-only quantization & \texttt{Page-LR16} / \texttt{Scalar-int8} \\
+    32-token seam / 15\% wide seam (Transformer) & \texttt{Seam ($w{=}32$)} / \texttt{Wide Seam (15\%)} \\
+    15\% / 25\% page refresh (Transformer) & \texttt{QuerySelect-Page (15\% / 25\%)} \\
+    15\% entry-probe refresh (Transformer) & \texttt{EntryProbe-Page (15\%)} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}[!ht]
+  \centering
+  \caption{\textbf{Gate \#1 failed the layer-0 and 4B string targets.} These \texttt{bfloat16} checks are exploratory.}
+  \label{tab:gate1}
+  \scriptsize
+  \setlength{\tabcolsep}{3.4pt}
+  \begin{tabular}{@{}lccccc@{}}
+    \toprule
+    \textbf{Model} & $N$ & \textbf{Single Match (KL)} & \textbf{Ref-1.0 Match (KL)} & \textbf{L0 Max $L_2$} & \textbf{Fail $\ge 0.001$} \\
+    \midrule
+    \texttt{Qwen3-4B} (H100)   & $\gOnePureN$  & $3/3$ ($\gOnePureMaxSingleKl$)  & $3/3$ ($\gOnePureMaxRefOneKl$)  & --- & --- \\
+    \texttt{Qwen3.5-4B} (H200) & $\gOneFourBN$ & $\gOneFourBSingleMatch/\gOneFourBN$ ($\gOneFourBMaxSingleKl$) & $\gOneFourBRefOneMatch/\gOneFourBN$ ($\gOneFourBMaxRefOneKl$) & $\gOneFourBMaxLZeroRel$ & $\gOneFourBLZeroFailCount/\gOneFourBN$ \\
+    \texttt{Qwen3.5-9B} (H200) & $\gOneNineBN$ & $\gOneNineBSingleMatch/\gOneNineBN$ ($\gOneNineBMaxSingleKl$) & $\gOneNineBRefOneMatch/\gOneNineBN$ ($\gOneNineBMaxRefOneKl$) & $\gOneNineBMaxLZeroRel$ & $\gOneNineBLZeroFailCount/\gOneNineBN$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}[!ht]
+  \centering
+  \caption{\textbf{Full 11-mode \texttt{Exp1} fixed-selection compression sweep.} Covers $40$ 2Wiki queries, $397$ passages, $1{,}356$ pages, and $295{,}888$ document tokens on \expOneGpu{}. Page modes share a dense \texttt{fp32} mask; tails use 8-token seams. Compare \texttt{KL\_ref} within each granularity; \texttt{KL\_full} uses \texttt{Full-Prefill}. State omits \texttt{fp32} exits ($+\compExpOneFixedSFpThirtyTwo$ fixed or $+\compExpOneArbSFpThirtyTwo$~MiB/1k arbitrary order). Appendix~\ref{app:protocol} explains the withdrawn exit-overwrite row.}
   \label{tab:comp}
-  \footnotesize
-  \setlength{\tabcolsep}{2.6pt}
+  \scriptsize
+  \setlength{\tabcolsep}{1.6pt}
   \begin{tabular}{@{}lcccccccccc@{}}
     \toprule
-    \textbf{Mode (Active Payload Only)} & \multicolumn{5}{c}{\textbf{Qwen3.5-4B (MiB/1k \& KL)}} & \multicolumn{5}{c}{\textbf{Qwen3.5-9B (MiB/1k \& KL)}} \\
+    \textbf{Mode (Active Only)} & \multicolumn{5}{c}{\textbf{Qwen3.5-4B (MiB/1k \& KL)}} & \multicolumn{5}{c}{\textbf{Qwen3.5-9B (MiB/1k \& KL)}} \\
     \cmidrule(lr){2-6}\cmidrule(lr){7-11}
-     & \textbf{St.} & \textbf{Op.} & \textbf{GDN} & \textbf{KL\_ref} & \textbf{KL\_full} & \textbf{St.} & \textbf{Op.} & \textbf{GDN} & \textbf{KL\_ref} & \textbf{KL\_full} \\
+     & \textbf{St.} & \textbf{Op.} & \textbf{GDN} & \textbf{KL\_r} & \textbf{KL\_f} & \textbf{St.} & \textbf{Op.} & \textbf{GDN} & \textbf{KL\_r} & \textbf{KL\_f} \\
     \midrule
     \texttt{Page-256 Dense (bf16)} & $\compFourBPgDenseSt$ & $\compFourBPgDenseOp$ & $\compFourBPgDenseGdn$ & $\compFourBPgDenseKlRef$ & $\compFourBPgDenseKlFull$ & $\compNineBPgDenseSt$ & $\compNineBPgDenseOp$ & $\compNineBPgDenseGdn$ & $\compNineBPgDenseKlRef$ & $\compNineBPgDenseKlFull$ \\
     \texttt{Page-256 LowRank-4}    & $\compFourBPgLrFourSt$ & $\compFourBPgLrFourOp$ & $\compFourBPgLrFourGdn$ & $\compFourBPgLrFourKlRef$ & $\compFourBPgLrFourKlFull$ & $\compNineBPgLrFourSt$ & $\compNineBPgLrFourOp$ & $\compNineBPgLrFourGdn$ & $\compNineBPgLrFourKlRef$ & $\compNineBPgLrFourKlFull$ \\
@@ -195,119 +371,25 @@ In the deployed approximation, we round $\gamma_h$ to \texttt{fp16} before subtr
   \end{tabular}
 \end{table}
 
-\begin{figure}[t]
+\clearpage
+\section{Full LongBench Tables, Paired Tests, and Split Breakdowns}
+\label{app:exp2}
+
+\textbf{Table~\ref{tab:exp2_full} reports all 31 pooled \texttt{Exp2} rows, Table~\ref{tab:pooled_stats} gives paired F1 tests, and Tables~\ref{tab:exp2_4b}--\ref{tab:exp2_pure} separate each LongBench split.}
+For \texttt{HYPIC} and page methods, \texttt{St} counts $U$ and \texttt{Conv1d} and \texttt{Op} counts $P$; only overwrite includes every $24$~MiB \texttt{bf16} exit in \texttt{St}. Even exact \texttt{Prefix-Only} changes the decoded string on nine pure-Transformer queries (max first-token KL $0.195$) and two 9B queries.
+
+\begin{table}[!ht]
   \centering
-  \includegraphics[width=\textwidth]{figures/fig2_v2_compression_tradeoff.pdf}
-  \caption{\textbf{Additive state dominates compressed pages, and precomputed exits add to passage storage.} Panel~a shows mean KL against each granularity's dense reference for all 11 compatible modes, excluding the withdrawn row. Parentheses give active GDN MiB/1k. We offset 4B and 9B vertically for clarity. Panel~b compares active 9B \texttt{Exp1} \texttt{Page-LR16} with \texttt{Exp2} \texttt{HYPIC-LR16} on HotpotQA and 2Wiki, with and without all \texttt{bfloat16} exits. The 2Wiki split counts $595$ additive states and $597$ convolution buffers. The dotted line marks $31.25$~MiB/1k of attention KV separately.}
-  \label{fig:comp}
-\end{figure}
-
-\begin{table}[t]
-  \centering
-  \caption{\textbf{Including all exits and KV reduces 9B passage compression from $\storNineBPoolActiveCompX\times$ to $\storNineBPoolFullCompX\times$.} We use archived two-decimal \texttt{Exp2} rates in MiB/1k across $2{,}205{,}800$ document tokens and $60$ questions per split. Active HYPIC counts $U$, \texttt{Conv1d}, and $P$. A $24$~MiB \texttt{bf16} exit adds $1.48$--$3.33$ for a fixed first passage. Precomputing all exits for arbitrary order without replay adds $14.97$--$33.16$. Both designs pay $\storNineBPoolAllSTokWgt$ pooled for exits and $31.25$ for KV, leaving $\storNineBPoolFullSavePct\%$ total savings. The overwrite controls already include exits and buffers.}
-  \label{tab:ledger}
-  \footnotesize
-  \setlength{\tabcolsep}{3.0pt}
-  \begin{tabular}{@{}lcccccc@{}}
-    \toprule
-    \textbf{Dataset (\texttt{9B}, \texttt{Exp2})} & \textbf{LR16 Act.} & \textbf{+Fixed $S$} & \textbf{+Arb.\ $S$} & \textbf{LR16+Arb} & \textbf{Dense Act.} & \textbf{Dense+Arb} \\
-     & ($U{+}\text{conv}{+}P$) & \textbf{(Fixed Tot.)} & \textbf{(All Pass.)} & \textbf{GDN (+KV)} & ($U{+}\text{conv}{+}P$) & \textbf{GDN (+KV)} \\
-    \midrule
-    \texttt{HotpotQA} ($803.1\text{k}$, $501$p) & $\qaNineBHotpotHypLrGdn$ & $+\storNineBHotpotFixedS$ ($\storNineBHotpotHypLrFixedTot$) & $+\storNineBHotpotArbS$ & $\storNineBHotpotHypLrArbTot$ ($55.61$) & $\qaNineBHotpotHypDenseGdn$ & $\storNineBHotpotHypDenseArbTot$ ($77.10$) \\
-    \texttt{2WikiMQA} ($432.1\text{k}$, $597$p) & $\qaNineBTwoWikiHypLrGdn$ & $+\storNineBTwoWikiFixedS$ ($\storNineBTwoWikiHypLrFixedTot$) & $+\storNineBTwoWikiArbS$ & $\storNineBTwoWikiHypLrArbTot$ ($85.42$) & $\qaNineBTwoWikiHypDenseGdn$ & $\storNineBTwoWikiHypDenseArbTot$ ($132.58$) \\
-    \texttt{MuSiQue}  ($970.7\text{k}$, $657$p) & $\qaNineBMusiqueHypLrGdn$ & $+\storNineBMusiqueFixedS$ ($\storNineBMusiqueHypLrFixedTot$) & $+\storNineBMusiqueArbS$ & $\storNineBMusiqueHypLrArbTot$ ($57.71$) & $\qaNineBMusiqueHypDenseGdn$ & $\storNineBMusiqueHypDenseArbTot$ ($80.99$) \\
-    \midrule
-    \textbf{Pooled Token-Wgt.} ($2.21\text{M}$) & $\storNineBPoolHypLrTokWgt$ & --- & $+\storNineBPoolAllSTokWgt$ & $\storNineBPoolHypLrArbGdn$ ($\storNineBPoolHypLrFullTot$) & $\storNineBPoolHypDenseTokWgt$ & $\storNineBPoolHypDenseArbGdn$ ($\storNineBPoolHypDenseFullTot$) \\
-    \bottomrule
-  \end{tabular}
-\end{table}
-
-\noindent\textbf{Smaller propagators do not guarantee lower KL.}
-Table~\ref{tab:comp} shows $\compNineBPgOpCompX\times$--$\compFourBPgOpCompX\times$ compression of $P$ on pages and $\compNineBHypOpCompX\times$--$\compFourBHypOpCompX\times$ on tails. Yet tail rank 8 has lower mean KL to its dense reference than rank 16 on both models. On 4B pages, \texttt{Scalar-int8} has lower KL to \texttt{Full-Prefill} than the dense mode. These modes change both $P$ and $U$.
-
-\noindent\textbf{We withdrew one incompatible result.}
-The storage logged for one \texttt{Exp1} exit-overwrite row conflicts with the data type in the source code. Appendix~\ref{app:protocol} documents the discrepancy.
-
-\noindent\textbf{Additive states and convolution buffers dominate page storage.}
-On 9B, \texttt{Page-LR16} uses $\compNineBPgLrSixteenGdn$~MiB/1k tokens of active recurrent storage. Quantized $U$ with its scales and \texttt{Conv1d} together account for $\compNineBPgStPct\%$. The propagator uses just $\compNineBPgLrSixteenOp$~MiB/1k tokens. Figure~\ref{fig:comp} separates these costs from those of passage caches.
-
-\noindent\textbf{Skipping replay of any first passage requires storing every exit.}
-Every approximate hybrid method in \texttt{Exp2} splices in $d_0$ at its compiled offset and installs its full $24.0$~MiB \texttt{bfloat16} exit state $S$. With fixed order, transport needs just one such exit per context. To accept any passage first with zero replay, we precompute and store all exits. Selective caching or replaying $d_0$ changes the budget.
-
-On 9B, replacing \texttt{HYPIC-Dense} with \texttt{HYPIC-LR16} cuts active recurrent storage from $\storNineBPoolHypDenseTokWgt$ to $\storNineBPoolHypLrTokWgt$~MiB/1k tokens. For arbitrary order, Table~\ref{tab:ledger} charges both designs $\storNineBPoolAllSTokWgt$ for exits and $31.25$ for KV in the same units. The pooled, token-weighted total falls from $\storNineBPoolHypDenseFullTot$ to $\storNineBPoolHypLrFullTot$~MiB/1k tokens, a $\storNineBPoolFullSavePct\%$ saving.
-
-\noindent\textbf{Overwrite already counts every $24$~MiB \texttt{bf16} exit and \texttt{Conv1d} buffer.}
-Counting them again would double-charge these methods. All storage comparisons use logical bytes per method. They exclude system prompts, live decode KV and the extra RAM used by the evaluation harness to hold all methods at once. We did not measure peak device memory. The ledger also excludes about $0.15$~MiB/1k tokens for centroids and first-value vectors.
-
-\subsection{Cache Reuse Methods and Refresh Budgets}
-\label{sec:budgets}
-
-\textbf{On 9B, the $25\%$ page budget recomputes about $\qaNineBQsTwentyFiveTotTokVsSeamX\times$ as many tokens as 32-token seams.}
-We call tokens recomputed at query time \emph{live}. Methods choose which tokens to recompute and how to update the state across skipped tokens. They share one PyTorch engine. Appendix~\ref{app:extraction} describes the tests.
-
-\noindent\textbf{Exact prefix reuse skips only the first passage and system prompt.}
-\texttt{Full-Prefill} processes the entire input at once. \texttt{Prefix-Only} reuses the system prompt and $d_0$, then processes $d_1$ through $d_{K-1}$ live. This guaranteed hit does not evaluate Marconi's full admission and eviction policy.
-
-\noindent\textbf{Our overwrite control discards the seam's recurrent correction whenever a tail remains.}
-\texttt{Exit-Overwrite} stores each isolated passage's full exit $\tilde{S}_{\mathrm{exit}}$ and \texttt{Conv1d} buffer, with no propagator. It uses $w{=}0$. \texttt{Exit-Overwrite+Seam} recomputes up to 32 leading tokens for KV. It installs the cached exit only if tokens remain. Passages of 32 tokens or fewer stay entirely live.
-
-Published LinearKV Algorithm~1 \citep{liu2026linearkv} initializes the state once and retains updates across selected tokens. Comparisons with our local control cannot establish how LinearKV would perform.
-
-\noindent\textbf{Passage transport carries the seam correction through the tail.}
-Our local \texttt{HYPIC-Dense} and \texttt{HYPIC-LR16} methods retain full-document KV. On each relocated passage they recompute up to 32 leading tokens in \texttt{Exp2}, compared with HYPIC's default of eight. For any remaining tail, they apply its cached $P_{\mathrm{tail}}$ and $U_{\mathrm{tail}}$ to $S_{\mathrm{live}}(w)$ using dense \texttt{bf16} or rank-16 \texttt{int8} storage.
-
-\noindent\textbf{QuerySelect ranks pages using the entire formatted question suffix.}
-We project raw suffix embeddings through the first full-attention layer and average over suffix tokens and grouped query heads. We rank relocated 256-token pages by cosine similarity to their precomputed, normalized key centroids at the local origin. Scoring needs no extra forward pass over the context.
-
-Prompt framing accounts for $\sufNonQHybPct\%$ of the median suffix on the hybrids and $\sufNonQPurePct\%$ on the pure Transformer. The score therefore mixes question content with formatting. We did not isolate the contribution of question semantics.
-
-\noindent\textbf{The budget includes tokens in the first passage.}
-\texttt{Q15} and \texttt{Q25} give \texttt{QuerySelect-GDN} a budget of $15\%$ or $25\%$ of all document tokens. Only relocated pages compete. The highest-scoring page always enters, even if it exceeds the budget. Later pages must fit. Across both hybrids and budgets, mean refresh ranges from $\qaNineBQsFifteenRelocMeanPct\%$ to $\qaFourBQsTwentyFiveRelocMeanPct\%$ of \emph{relocated} tokens.
-
-\noindent\textbf{The mean refresh fraction weights questions equally.}
-On 9B, \texttt{Q25} uses $\qaNineBQsTwentyFiveMeanFracVsSeamX\times$ the mean per-question refresh fraction of 32-token seams. Summing live document tokens gives longer contexts more weight and yields the $\qaNineBQsTwentyFiveTotTokVsSeamX\times$ ratio. Neither ratio measures FLOPs or latency. Appendix~\ref{app:selectors} gives per-query bounds and \texttt{Q15} ratios.
-
-\noindent\textbf{Skipped pages reuse RoPE-shifted KV.}
-The GDN variants also apply rank-16 \texttt{int8} transport. \texttt{NoGDN} installs only the static $U_p$. We ran \texttt{QuerySelect-NoGDN} at $15\%$ only. Hybrid \texttt{Zero-Refresh} uses low-rank transport on every relocated page without refreshing any tokens.
-
-\noindent\textbf{EntryProbe ranks pages by how much their first token changes.}
-It probes each relocated page's entry token against the system prompt and $d_0$, then ranks pages by the $L_1$ change in the last attention layer's value vector. We test \texttt{EntryProbe-GDN} and \texttt{EntryProbe-NoGDN} at $15\%$. This page-level proxy differs from CacheBlend's layerwise token selection. Probe tokens fall outside reported refresh.
-
-\noindent\textbf{The pure Transformer needs only KV.}
-We test \texttt{Zero-Refresh}, a 32-token \texttt{Seam}, \texttt{Wide Seam}, \texttt{EntryProbe-Page} at $15\%$, and \texttt{QuerySelect-Page} at $15\%$ and $25\%$. \texttt{Wide Seam} recomputes the leading $15\%$ of each relocated passage, averaging $13.5\%$ of all document tokens.
-
-\section{End-to-End Multi-Hop QA on Permuted LongBench}
-\label{sec:eval}
-
-\textbf{The benefits of refreshing more tokens depend on the checkpoint.}
-On 4B, passage transport beats overwrite. On 9B, only the larger page budget beats low-rank transport in the primary F1 test. These methods recompute different numbers of tokens, as Section~\ref{sec:budgets} shows.
-
-\noindent\textbf{Each model sees the same shuffled passages.}
-In \texttt{Exp2}, we run all three unquantized \texttt{bfloat16} checkpoints on \expTwoGpu{}. Each split has $\qaFourBHotpotN$ questions, giving $\qaFourBPoolN$ per model and $540$ model--query cases. We strip ordinal headers and shuffle once per question. The seeds are $2028$ for HotpotQA, $2026$ for 2WikiMultihopQA, and $2027$ for MuSiQue. Supporting facts can remain in the first passage.
-
-We use a custom extractive prompt and suppress thinking. We decode greedily, set \texttt{max\_new\_tokens=24} in place of the official 32-token cap, and keep only the first line. Appendix~\ref{app:manifest} identifies the LongBench snapshot and per-query logs.
-
-\noindent\textbf{Correctness and agreement answer different questions.}
-Token F1 compares each answer with ground truth. \texttt{Agree-F1} measures normalized token overlap with the answer from \texttt{Full-Prefill}. It can credit different strings. Even exact prefix reuse changes the string on nine pure Transformer queries and two 9B queries. First-token KL reaches $0.195$ on the pure model.
-
-We pool the four-decimal JSONL rows directly. Full-precision rescoring leaves all $32$ displayed pooled F1 and \texttt{Agree-F1} means unchanged. We also report first-token KL and Jensen--Shannon divergence (JSD), the fraction of all document tokens recomputed, and active GDN storage.
-
-\noindent\textbf{Two borderline results depend on the sign-flip test.}
-Our primary paired tests use $10{,}000$ Monte Carlo draws. We apply Holm--Bonferroni correction \citep{holm1979simple} separately per model and metric, over 12 contrasts per hybrid and four for the pure Transformer. Table~\ref{tab:pooled_stats} also gives exact integer-scaled tests with the same correction. All pooled and split contrasts are exploratory.
-
-\begin{table}[t]
-  \centering
-  \caption{\textbf{The highest approximate F1 depends on the checkpoint.} We pool four-decimal JSONL scores, agreement, KL and refresh fractions across $180$ shuffled LongBench questions per model, $60$ per split, in unquantized \texttt{bfloat16} on \expTwoGpu{}. GDN* averages active storage equally across splits. HYPIC and page methods omit first-passage $S$. Overwrite includes all $24$~MiB \texttt{bf16} exits and convolution buffers. Full and prefix methods log $0.00$ persistent artifact bytes by convention. Table~\ref{tab:ledger} and Appendix~\ref{app:accounting} give storage details. Tables~\ref{tab:exp2_4b}--\ref{tab:exp2_pure} give split intervals and tests.}
-  \label{tab:exp2_main}
-  \footnotesize
-  \setlength{\tabcolsep}{3.2pt}
+  \caption{\textbf{Full 31-row pooled \texttt{Exp2} LongBench results ($N{=}180$/model, $60$/split, \texttt{bfloat16} on \expTwoGpu{}).} GDN* averages active storage equally across splits (omitting first-passage $S$ for HYPIC/page arms; overwrite already includes all exits and buffers). Table~\ref{tab:ledger} gives token-weighted full totals.}
+  \label{tab:exp2_full}
+  \scriptsize
+  \setlength{\tabcolsep}{1.8pt}
   \renewcommand{\arraystretch}{0.94}
   \begin{tabular}{@{}lcccccccc@{}}
     \toprule
-    \textbf{Model / Arm} & \textbf{Hotpot} & \textbf{2Wiki} & \textbf{MuSiQue} & \textbf{Pool F1} & \textbf{Agree} & \textbf{KL} & \textbf{Refr.} & \textbf{GDN*} \\
-     & \textbf{F1 (\%)} & \textbf{F1 (\%)} & \textbf{F1 (\%)} & \textbf{(\%)} & \textbf{(\%)} & \textbf{(nats)} & \textbf{(\%)} & \textbf{(MiB/1k)} \\
+    \textbf{Model / Arm} & \textbf{Hot.} & \textbf{2Wiki} & \textbf{MuS.} & \textbf{Pool} & \textbf{Agr.} & \textbf{KL} & \textbf{Refr.} & \textbf{GDN*} \\
     \midrule
-    \multicolumn{9}{@{}l}{\textit{\texttt{Qwen3-4B} (Pure Transformer, 36 attn, $140.625$~MiB/1k KV) --- Pooled $N{=}\qaPureFourBPoolN$}} \\
+    \multicolumn{9}{@{}l}{\textit{\texttt{Qwen3-4B} (Pure Transformer, 36 attn, $140.625$~MiB/1k KV) --- $N{=}\qaPureFourBPoolN$}} \\
     \texttt{Full-Prefill}              & $\qaPureFourBHotpotFullFOne$ & $\qaPureFourBTwoWikiFullFOne$ & $\qaPureFourBMusiqueFullFOne$ & $\qaPureFourBPoolFullFOne$ & $\qaPureFourBPoolFullAgree$ & $\qaPureFourBPoolFullKl$ & $\qaPureFourBPoolFullRecomp$ & $0.00$ \\
     \texttt{Prefix-Only ($d_0$)}       & $\qaPureFourBHotpotPrefixFOne$ & $\qaPureFourBTwoWikiPrefixFOne$ & $\qaPureFourBMusiquePrefixFOne$ & $\qaPureFourBPoolPrefixFOne$ & $\qaPureFourBPoolPrefixAgree$ & $\qaPureFourBPoolPrefixKl$ & $\qaPureFourBPoolPrefixRecomp$ & $0.00$ \\
     \texttt{Zero-Refresh}              & $\qaPureFourBHotpotZeroFOne$ & $\qaPureFourBTwoWikiZeroFOne$ & $\qaPureFourBMusiqueZeroFOne$ & $\qaPureFourBPoolZeroFOne$ & $\qaPureFourBPoolZeroAgree$ & $\qaPureFourBPoolZeroKl$ & $\qaPureFourBPoolZeroRecomp$ & $0.00$ \\
@@ -317,7 +399,7 @@ Our primary paired tests use $10{,}000$ Monte Carlo draws. We apply Holm--Bonfer
     \texttt{QuerySelect-Page (15\%)}   & $\qaPureFourBHotpotQsPageFifteenFOne$ & $\qaPureFourBTwoWikiQsPageFifteenFOne$ & $\qaPureFourBMusiqueQsPageFifteenFOne$ & $\qaPureFourBPoolQsPageFifteenFOne$ & $\qaPureFourBPoolQsPageFifteenAgree$ & $\qaPureFourBPoolQsPageFifteenKl$ & $\qaPureFourBPoolQsPageFifteenRecomp$ & $0.00$ \\
     \texttt{QuerySelect-Page (25\%)}   & $\qaPureFourBHotpotQsPageTwentyFiveFOne$ & $\qaPureFourBTwoWikiQsPageTwentyFiveFOne$ & $\qaPureFourBMusiqueQsPageTwentyFiveFOne$ & $\qaPureFourBPoolQsPageTwentyFiveFOne$ & $\qaPureFourBPoolQsPageTwentyFiveAgree$ & $\qaPureFourBPoolQsPageTwentyFiveKl$ & $\qaPureFourBPoolQsPageTwentyFiveRecomp$ & $0.00$ \\
     \midrule
-    \multicolumn{9}{@{}l}{\textit{\texttt{Qwen3.5-4B} (3:1 GDN Hybrid, 24 GDN + 8 attn, $31.25$~MiB/1k KV) --- Pooled $N{=}\qaFourBPoolN$}} \\
+    \multicolumn{9}{@{}l}{\textit{\texttt{Qwen3.5-4B} (3:1 GDN Hybrid, 24 GDN + 8 attn, $31.25$~MiB/1k KV) --- $N{=}\qaFourBPoolN$}} \\
     \texttt{Full-Prefill}              & $\qaFourBHotpotFullFOne$ & $\qaFourBTwoWikiFullFOne$ & $\qaFourBMusiqueFullFOne$ & $\qaFourBPoolFullFOne$ & $\qaFourBPoolFullAgree$ & $\qaFourBPoolFullKl$ & $\qaFourBPoolFullRecomp$ & $0.00$ \\
     \texttt{Prefix-Only ($d_0$)}       & $\qaFourBHotpotPrefixFOne$ & $\qaFourBTwoWikiPrefixFOne$ & $\qaFourBMusiquePrefixFOne$ & $\qaFourBPoolPrefixFOne$ & $\qaFourBPoolPrefixAgree$ & $\qaFourBPoolPrefixKl$ & $\qaFourBPoolPrefixRecomp$ & $0.00$ \\
     \texttt{Zero-Refresh (lr16)}       & $\qaFourBHotpotZeroFOne$ & $\qaFourBTwoWikiZeroFOne$ & $\qaFourBMusiqueZeroFOne$ & $\qaFourBPoolZeroFOne$ & $\qaFourBPoolZeroAgree$ & $\qaFourBPoolZeroKl$ & $\qaFourBPoolZeroRecomp$ & $\qaFourBPoolZeroGdn$ \\
@@ -331,7 +413,7 @@ Our primary paired tests use $10{,}000$ Monte Carlo draws. We apply Holm--Bonfer
     \texttt{QuerySelect-GDN (15\%)}    & $\qaFourBHotpotQsGdnFifteenFOne$ & $\qaFourBTwoWikiQsGdnFifteenFOne$ & $\qaFourBMusiqueQsGdnFifteenFOne$ & $\qaFourBPoolQsGdnFifteenFOne$ & $\qaFourBPoolQsGdnFifteenAgree$ & $\qaFourBPoolQsGdnFifteenKl$ & $\qaFourBPoolQsGdnFifteenRecomp$ & $\qaFourBPoolQsGdnFifteenGdn$ \\
     \texttt{QuerySelect-GDN (25\%)}    & $\qaFourBHotpotQsGdnTwentyFiveFOne$ & $\qaFourBTwoWikiQsGdnTwentyFiveFOne$ & $\qaFourBMusiqueQsGdnTwentyFiveFOne$ & $\qaFourBPoolQsGdnTwentyFiveFOne$ & $\qaFourBPoolQsGdnTwentyFiveAgree$ & $\qaFourBPoolQsGdnTwentyFiveKl$ & $\qaFourBPoolQsGdnTwentyFiveRecomp$ & $\qaFourBPoolQsGdnTwentyFiveGdn$ \\
     \midrule
-    \multicolumn{9}{@{}l}{\textit{\texttt{Qwen3.5-9B} (3:1 GDN Hybrid, 24 GDN + 8 attn, $31.25$~MiB/1k KV) --- Pooled $N{=}\qaNineBPoolN$}} \\
+    \multicolumn{9}{@{}l}{\textit{\texttt{Qwen3.5-9B} (3:1 GDN Hybrid, 24 GDN + 8 attn, $31.25$~MiB/1k KV) --- $N{=}\qaNineBPoolN$}} \\
     \texttt{Full-Prefill}              & $\qaNineBHotpotFullFOne$ & $\qaNineBTwoWikiFullFOne$ & $\qaNineBMusiqueFullFOne$ & $\qaNineBPoolFullFOne$ & $\qaNineBPoolFullAgree$ & $\qaNineBPoolFullKl$ & $\qaNineBPoolFullRecomp$ & $0.00$ \\
     \texttt{Prefix-Only ($d_0$)}       & $\qaNineBHotpotPrefixFOne$ & $\qaNineBTwoWikiPrefixFOne$ & $\qaNineBMusiquePrefixFOne$ & $\qaNineBPoolPrefixFOne$ & $\qaNineBPoolPrefixAgree$ & $\qaNineBPoolPrefixKl$ & $\qaNineBPoolPrefixRecomp$ & $0.00$ \\
     \texttt{Zero-Refresh (lr16)}       & $\qaNineBHotpotZeroFOne$ & $\qaNineBTwoWikiZeroFOne$ & $\qaNineBMusiqueZeroFOne$ & $\qaNineBPoolZeroFOne$ & $\qaNineBPoolZeroAgree$ & $\qaNineBPoolZeroKl$ & $\qaNineBPoolZeroRecomp$ & $\qaNineBPoolZeroGdn$ \\
@@ -348,15 +430,15 @@ Our primary paired tests use $10{,}000$ Monte Carlo draws. We apply Holm--Bonfer
   \end{tabular}
 \end{table}
 
-\begin{table}[t]
+\begin{table}[!ht]
   \centering
-  \caption{\textbf{Two borderline F1 gains reach significance only with exact enumeration.} We report exploratory paired differences in points across $180$ questions, $95\%$ percentile bootstrap intervals, and Holm-adjusted sign-flip tests. The original Monte Carlo estimates remain primary. Finite sampling changes the decision at $0.05$ for 4B Q25 versus overwrite and 9B Q15 versus LR16. The exact column shows the sensitivity.}
+  \caption{\textbf{Two borderline F1 gains reach significance only with exact enumeration.} Exploratory paired differences ($N{=}180$), $95\%$ bootstrap intervals, and Holm-adjusted sign-flip tests. Monte Carlo estimates remain primary; finite sampling changes the $0.05$ decision for 4B Q25 vs.\ overwrite and 9B Q15 vs.\ LR16.}
   \label{tab:pooled_stats}
-  \footnotesize
-  \setlength{\tabcolsep}{4.2pt}
+  \scriptsize
+  \setlength{\tabcolsep}{2.4pt}
   \begin{tabular}{@{}llccc@{}}
     \toprule
-    \textbf{Model} & \textbf{Paired Contrast ($N{=}180$)} & \textbf{$\Delta$ F1 [95\% CI]} & \textbf{MC Holm $p$} & \textbf{Exact Holm $p$} \\
+    \textbf{Model} & \textbf{Paired Contrast ($N{=}180$)} & \textbf{$\Delta$ F1 [95\% CI]} & \textbf{MC $p$} & \textbf{Exact $p$} \\
     \midrule
     \texttt{Qwen3-4B}   & \texttt{Wide Seam (15\%) $-$ QuerySelect (15\%)} & $\qaPureFourBPoolEpicWideVsQsDiffFOne$ [$\qaPureFourBPoolEpicWideVsQsCiLo, \qaPureFourBPoolEpicWideVsQsCiHi$] & $\qaPureFourBPoolEpicWideVsQsPHolmFOne$ & $\qaPureFourBPoolEpicWideVsQsPHolmExactFOne$ \\
     \midrule
@@ -379,235 +461,76 @@ Our primary paired tests use $10{,}000$ Monte Carlo draws. We apply Holm--Bonfer
   \end{tabular}
 \end{table}
 
-\begin{figure}[t]
-  \centering
-  \includegraphics[width=\textwidth]{figures/fig3_v2_longbench_pareto.pdf}
-  \caption{\textbf{Lower median latency can coincide with lower F1.} Panels~a--c show unquantized \texttt{bfloat16} LongBench scores for both hybrids and the pure Transformer at $N{=}60$ per split. Panel~d plots separate points for eager H100 speed and HotpotQA F1 recovery. The star marks full prefill at $1.0\times$ and $100\%$. Hollow markers denote exact prefix hits. We reconstruct quality from \texttt{Exp2} indices $1$--$25$ because \texttt{Exp3} lacks IDs and predictions. On 9B, LR16 leads overwrite on those $25$ questions, $\qaNineBHpSubHypLrFOne$ versus $\qaNineBHpSubLinKvSeamFOne$, but trails on all $60$, $\qaNineBHotpotHypLrFOne$ versus $\qaNineBHotpotLinKvSeamFOne$.}
-  \label{fig:exp2}
-\end{figure}
-
-\noindent\textbf{1. Wide Seam leads the approximate methods on the pure Transformer.}
-It scores $\qaPureFourBPoolEpicWideFOne\%$ pooled F1. Against \texttt{QuerySelect-Page} at $15\%$, it significantly improves \texttt{Agree-F1} and lowers KL, but the pooled F1 difference is inconclusive. The ranking reverses on MuSiQue, where page selection scores $\qaPureFourBMusiqueQsPageFifteenFOne\%$ and \texttt{Wide Seam} scores $\qaPureFourBMusiqueEpicWideFOne\%$. Tables~\ref{tab:exp2_main} and~\ref{tab:pooled_stats} report the scores and paired F1 tests.
-
-\noindent\textbf{2. On the 4B hybrid, both passage maps beat our overwrite control.}
-\texttt{HYPIC-Dense} gains $\qaFourBPoolHypVsLinKvDiffFOne$ F1 points and \texttt{HYPIC-LR16} gains $\qaFourBPoolHypLrVsLinKvDiffFOne$ over \texttt{Exit-Overwrite+Seam}. Both gains survive Monte Carlo and exact testing. The difference between the two maps is non-significant, but the confidence interval allows a loss of more than four points for LR16.
-
-\texttt{Q25} and LR16 have similar 4B F1 estimates. We did not test equivalence. \texttt{Q25} significantly lowers KL relative to LR16. Its F1 gain over overwrite reaches significance only under exact enumeration.
-
-\noindent\textbf{3. On 9B, Q25 beats overwrite and LR16, but neither budget significantly beats HYPIC-Dense.}
-Compared with \texttt{Exit-Overwrite+Seam}, \texttt{Q15} gains $\qaNineBPoolQsVsLinKvDiffFOne$ pooled F1 points and \texttt{Q25} gains $\qaNineBPoolQsTwentyFiveVsLinKvDiffFOne$. The \texttt{Q15} gain does not reach significance on any individual split after correction.
-
-Against \texttt{HYPIC-LR16}, \texttt{Q25} gains $\qaNineBPoolQsTwentyFiveVsHypLrDiffFOne$ points while recomputing about $\qaNineBQsTwentyFiveTotTokVsSeamX\times$ as many tokens. The \texttt{Q15} gain over LR16 reaches significance only under exact enumeration. Against \texttt{HYPIC-Dense}, both F1 intervals in Table~\ref{tab:pooled_stats} include zero and neither test finds a significant gain.
-
-\texttt{Q15} beats \texttt{EntryProbe-GDN} significantly on \texttt{Agree-F1} but has no significant F1 gain over either \texttt{EntryProbe-GDN} or \texttt{QuerySelect-NoGDN}. We ran no $25\%$ \texttt{NoGDN} control. The exploratory checkpoint interaction in Appendix~\ref{app:stats} cannot establish a scaling effect.
-
-\noindent\textbf{4. 2WikiMultihopQA accounts for most of the remaining F1 gap.}
-Relative to \texttt{Full-Prefill}, the pooled \texttt{Q25} differences are $\qaFourBPoolQsTwentyFiveVsFullDiffFOne$ F1 points on 4B and $\qaNineBPoolQsTwentyFiveVsFullDiffFOne$ on 9B. With equal-sized splits, 2WikiMultihopQA contributes $\qaFourBGapTwoWikiSharePct\%$ and $\qaNineBGapTwoWikiSharePct\%$ of those shortfalls, respectively.
-
-On 9B, \texttt{Q25} recovers $\qaNineBHotpotQsGdnTwentyFiveRecPct\%$ of full-prefill F1 on HotpotQA alone. Figure~\ref{fig:exp2} shows how recovery varies across tasks. Without supporting-fact placement labels or rerouting ablations, we cannot attribute the gap to a single cause.
-
-\section{Observed Eager H100 Runtime Behavior}
-\label{sec:timing}
-
-\textbf{No timed method reduced latency at matched answer quality.}
-In \texttt{Exp3} we measure warm \emph{time to first logits} in eager HuggingFace PyTorch on \expThreeGpu{}. Timing starts after tokenization and authorization and ends before argmax or decoding. Each method compiles its own cache offline.
-
-After one warm-up query, we run $\expThreeNRepeats$ randomized repeats over $\expThreeNQueries$ HotpotQA queries. The prefix-hit and pure-seam paths had no separate warm-up. The logs omit per-trial latencies, query IDs, and predictions. To estimate quality for Figure~\ref{fig:exp2}, we use \texttt{Exp2} answers at the intended indices $1$ through $\expThreeNQueries$. We cannot verify the pairing from the timing logs.
-
-\begin{table}[t]
-  \centering
-  \caption{\textbf{Both 9B methods with faster medians have slower p95 latency.} We measure warm time to first logits in eager HuggingFace PyTorch on \expThreeGpu{}. Medians and p95 cover $75$ calls across $\expThreeNQueries$ HotpotQA queries and $\expThreeNRepeats$ repeats. Median document lengths are \tmPureFourBMedDocTok{} tokens for Qwen3-4B and \tmFourBMedDocTok{} for both hybrids. Idealized break-even $N^* = T_{\mathrm{compile}} / (T_{\mathrm{full}} - T_{\mathrm{link}})$ applies only to positive median savings. Appendix~\ref{app:timing} gives the offline compilation times.}
-  \label{tab:timing}
-  \footnotesize
-  \setlength{\tabcolsep}{4.0pt}
-  \begin{tabular}{@{}llcccc@{}}
-    \toprule
-    \textbf{Model} & \textbf{Method} & \textbf{Med (ms)} & \textbf{p95 (ms)} & \textbf{Speedup (Med)} & \textbf{Ideal $N^*$} \\
-    \midrule
-    \texttt{Qwen3-4B}   & \texttt{Full-Prefill}           & $\tmPureFourBFullMedMs$ & $\tmPureFourBFullPnfMs$ & $\tmPureFourBFullSpeedX\times$ & --- \\
-    \texttt{Qwen3-4B}   & \texttt{Prefix-Only ($d_0$)}    & $\tmPureFourBPrefixMedMs$ & $\tmPureFourBPrefixPnfMs$ & $\tmPureFourBPrefixSpeedX\times$ & --- \\
-    \texttt{Qwen3-4B}   & \texttt{Seam ($w{=}32$)}        & $\tmPureFourBEpicSeamMedMs$ & $\tmPureFourBEpicSeamPnfMs$ & $\tmPureFourBEpicSeamSpeedX\times$ & $\tmPureFourBEpicSeamNStar$ \\
-    \texttt{Qwen3-4B}   & \texttt{QuerySelect-Page (15\%)}& $\tmPureFourBQsFifteenMedMs$ & $\tmPureFourBQsFifteenPnfMs$ & $\tmPureFourBQsFifteenSpeedX\times$ & $\tmPureFourBQsFifteenNStar$ \\
-    \texttt{Qwen3-4B}   & \texttt{QuerySelect-Page (25\%)}& $\tmPureFourBQsTwentyFiveMedMs$ & $\tmPureFourBQsTwentyFivePnfMs$ & $\tmPureFourBQsTwentyFiveSpeedX\times$ & $\tmPureFourBQsTwentyFiveNStar$ \\
-    \midrule
-    \texttt{Qwen3.5-4B} & \texttt{Full-Prefill}           & $\tmFourBFullMedMs$ & $\tmFourBFullPnfMs$ & $\tmFourBFullSpeedX\times$ & --- \\
-    \texttt{Qwen3.5-4B} & \texttt{Prefix-Only ($d_0$)}    & $\tmFourBPrefixMedMs$ & $\tmFourBPrefixPnfMs$ & $\tmFourBPrefixSpeedX\times$ & --- \\
-    \texttt{Qwen3.5-4B} & \texttt{Exit-Overwrite+Seam (32)}& $\tmFourBLinKvSeamMedMs$ & $\tmFourBLinKvSeamPnfMs$ & $\tmFourBLinKvSeamSpeedX\times$ & $\tmFourBLinKvSeamNStar$ \\
-    \texttt{Qwen3.5-4B} & \texttt{HYPIC-LowRank16 ($w{=}32$)}& $\tmFourBHypLrMedMs$ & $\tmFourBHypLrPnfMs$ & $\tmFourBHypLrSpeedX\times$ & $\tmFourBHypLrNStar$ \\
-    \texttt{Qwen3.5-4B} & \texttt{QuerySelect-GDN (15\%)} & $\tmFourBQsFifteenMedMs$ & $\tmFourBQsFifteenPnfMs$ & $\tmFourBQsFifteenSpeedX\times$ & $\tmFourBQsFifteenNStar$ \\
-    \texttt{Qwen3.5-4B} & \texttt{QuerySelect-GDN (25\%)} & $\tmFourBQsTwentyFiveMedMs$ & $\tmFourBQsTwentyFivePnfMs$ & $\tmFourBQsTwentyFiveSpeedX\times$ & $\tmFourBQsTwentyFiveNStar$ \\
-    \midrule
-    \texttt{Qwen3.5-9B} & \texttt{Full-Prefill}           & $\tmNineBFullMedMs$ & $\tmNineBFullPnfMs$ & $\tmNineBFullSpeedX\times$ & --- \\
-    \texttt{Qwen3.5-9B} & \texttt{Prefix-Only ($d_0$)}    & $\tmNineBPrefixMedMs$ & $\tmNineBPrefixPnfMs$ & $\tmNineBPrefixSpeedX\times$ & --- \\
-    \texttt{Qwen3.5-9B} & \texttt{Exit-Overwrite+Seam (32)}& $\tmNineBLinKvSeamMedMs$ & $\tmNineBLinKvSeamPnfMs$ & $\tmNineBLinKvSeamSpeedX\times$ & $\tmNineBLinKvSeamNStar$ \\
-    \texttt{Qwen3.5-9B} & \texttt{HYPIC-LowRank16 ($w{=}32$)}& $\tmNineBHypLrMedMs$ & $\tmNineBHypLrPnfMs$ & $\tmNineBHypLrSpeedX\times$ & $\tmNineBHypLrNStar$ \\
-    \texttt{Qwen3.5-9B} & \texttt{QuerySelect-GDN (15\%)} & $\tmNineBQsFifteenMedMs$ & $\tmNineBQsFifteenPnfMs$ & $\tmNineBQsFifteenSpeedX\times$ & $\tmNineBQsFifteenNStar$ \\
-    \texttt{Qwen3.5-9B} & \texttt{QuerySelect-GDN (25\%)} & $\tmNineBQsTwentyFiveMedMs$ & $\tmNineBQsTwentyFivePnfMs$ & $\tmNineBQsTwentyFiveSpeedX\times$ & $\tmNineBQsTwentyFiveNStar$ \\
-    \bottomrule
-  \end{tabular}
-\end{table}
-
-\noindent\textbf{Even an exact prefix hit takes longer than a single full prefill.}
-\texttt{Prefix-Only} skips about $11.2\%$ of document tokens and processes the rest in one cached call. Its median latency exceeds that of \texttt{Full-Prefill} on all three checkpoints in Table~\ref{tab:timing}. On the hybrids, multi-span \texttt{QuerySelect-GDN} achieves only $\tmFourBQsTwentyFiveSpeedX\times$--$\tmNineBQsFifteenSpeedX\times$ full-prefill speed. Compiling operators offline takes $2.2\times$--$3.3\times$ as long as compiling KV and exits.
-
-\noindent\textbf{Both faster 9B medians come with higher p95 latency and lower F1.}
-\texttt{Exit-Overwrite+Seam} achieves a median speedup of $\tmNineBLinKvSeamSpeedX\times$ and \texttt{HYPIC-LR16} achieves $\tmNineBHypLrSpeedX\times$. Their 95th-percentile latencies rise to $\tmNineBLinKvSeamPnfMs$ and $\tmNineBHypLrPnfMs$~ms, respectively, from $\tmNineBFullPnfMs$~ms for full prefill.
-
-On the reconstructed $N{=}25$ subset, the F1 differences from full prefill are $-\qaNineBSubTwentyFiveExitDrop$ for overwrite and $-\qaNineBSubTwentyFiveLrDrop$ for LR16. Their order reverses on all $N{=}60$ HotpotQA questions, where the differences are $-16.2$ and $-17.6$ points. Appendix~\ref{app:timing} gives compile costs and timing differences.
-
-\noindent\textbf{The cause of the overhead remains unverified.}
-A nonempty \texttt{DynamicCache} may trigger dense four-dimensional offset masks, prevent fast causal SDPA dispatch, or require repeated \texttt{torch.cat} copies. Per-page \texttt{.item()} calls may add synchronization to the reference GDN and convolution loops. We have neither CUDA kernel traces nor controlled mask or allocator ablations to test these hypotheses.
-
-\section{Related Work}
-\label{sec:related}
-
-\textbf{Hybrid caches must carry recurrent state as well as attention KV across passage boundaries.}
-For exact prefixes, vLLM manages KV in pages \citep{kwon2023pagedattention} and SGLang indexes prefixes with radix trees \citep{zheng2024sglang}. Marconi extends prefix caching to hybrid recurrent checkpoints with resource-constrained admission and eviction \citep{pan2025marconi}.
-
-\noindent\textbf{Transformer methods differ in how they reconnect cached passages.}
-TurboRAG \citep{lu2024turborag}, Block-Attention \citep{ma2024blockattention}, and KVLink \citep{yang2025kvlink} use cache-aware training, block masks, or learned linking tokens. EPIC \citep{hu2025epic} refreshes tokens near chunk boundaries. CacheBlend \citep{yao2025cacheblend} selects individual tokens layer by layer using KV deviations.
-
-FusionRAG \citep{wang2026fusionrag} combines offline context from retrieval neighbors with sparse recomputation based on final-layer question-to-key scores. ProphetKV \citep{wang2026prophetkv} runs the query against approximate caches and aggregates attention scores across layers.
-
-\noindent\textbf{Our controls differ from the published hybrid methods.}
-In HYPIC, Yifei~Liu et al.\ \citep{liu2026hypic} compose affine maps after convolution warm-up and an eight-token default seam. LinearKV by Yirui~Liu et al.\ \citep{liu2026linearkv} initializes once from a cached block and keeps updates across selected tokens. The authors also flag frozen upper-layer projections.
-
-We claim no priority for affine transport and do not refute LinearKV. We measure how $U$ and first-passage $S$ limit compression, how refresh affects shuffled LongBench scores, and what reuse costs in eager HuggingFace.
-
-\noindent\textbf{Cache isolation remains a separate question.}
-PROMPTPEEK \citep{wu2025promptpeek}, SafeKV \citep{chu2025safekv}, and KVGov \citep{addagada2026kvgov} motivate capability-scoped isolation for multi-tenant KV caches. We implement it in \nolinkurl{src/lmf_kv/acl.py} and \nolinkurl{page_pool.py} but do not evaluate side channels.
-
-\section{Limitations and Future Work}
-\label{sec:limits}
-
-\textbf{The results depend on the controls, cache policy, and execution path.}
-
-\begin{enumerate}[leftmargin=1.5em,itemsep=0.22em,topsep=0.12em]
-  \item \textbf{IsolatedKV-Splice uses no block mask, and our overwrite control differs from LinearKV.}
-  Future tests should cross masking and resets in a $2{\times}2$ design and run LinearKV Algorithm~1 with matched selectors.
-
-  \item \textbf{Gate \#1 missed the $0.001$ layer-0 relative $L_2$ and 4B exact-string targets.}
-  We also withdrew the $18.36$~MiB/1k \texttt{Exp1} overwrite row for a source-to-log dtype mismatch.
-
-  \item \textbf{We test one hybrid family, Qwen3.5, with a custom prompt and unequal budgets.}
-  Across 60 questions per split and 180 per model, we never isolate question content from prompt framing, which accounts for $\sufNonQHybPct\%$ of the median hybrid suffix.
-
-  \item \textbf{Compressing $P$ leaves $U$, \texttt{Conv1d}, and all first-passage exits.}
-  Storing selected exits or replaying $d_0$ could reduce the cost of arbitrary order.
-
-  \item \textbf{Exp3 reports eager medians and p95 without per-trial times, memory peaks, or CUDA traces.}
-  To test serving speedups, compare backends with paged KV, prefix-aware FlashAttention, and fused \texttt{flash-linear-attention}.
-\end{enumerate}
-
-\interlinepenalty=0
-\setlength{\parskip}{0.24em}
-\bibliographystyle{plainnat}
-\bibliography{references}
-
-\clearpage
-\appendix
-
-\section{Exploratory Real-Weights Numerical Check (Gate \#1)}
-\label{app:gate1}
-
-\textbf{Gate \#1 failed despite low KL.}
-Table~\ref{tab:gate1} separates the H100 Qwen3-4B run in \nolinkurl{gate1_h100_bf16.json} from the \expOneGpu{} hybrid runs in \nolinkurl{exp1_v2_h100_bf16.json}. All hybrid cases missed the $0.001$ layer-0 relative $L_2$ target. The 4B hybrid missed both $10/10$ string targets. Logged booleans over 8 or 16 decoded tokens cannot localize differences. Only the CPU tests assert the \texttt{int8} finite-value condition.
-
-A separate preliminary H100 Qwen3.5-4B check in the first log gave $3/5$ single-document matches, $5/5$ matches at refresh 1.0 and $5/5$ layer-0 failures at or above $0.001$, with maximum error $0.0043$. We do not pool this $N{=}5$ run.
-
 \begin{table}[!ht]
   \centering
-  \caption{\textbf{Gate \#1 failed the layer-0 and 4B string targets.} These \texttt{bfloat16} checks are exploratory.}
-  \label{tab:gate1}
-  \footnotesize
-  \setlength{\tabcolsep}{4.6pt}
-  \begin{tabular}{@{}lccccc@{}}
-    \toprule
-    \textbf{Model} & $N$ & \textbf{Single Match (Max KL)} & \textbf{Ref-1.0 Match (Max KL)} & \textbf{L0 Seam-8 Max $L_2$} & \textbf{Fail $\ge 0.001$} \\
-    \midrule
-    \texttt{Qwen3-4B} (H100)   & $\gOnePureN$  & $3/3$ ($\gOnePureMaxSingleKl$)  & $3/3$ ($\gOnePureMaxRefOneKl$)  & --- & --- \\
-    \texttt{Qwen3.5-4B} (H200) & $\gOneFourBN$ & $\gOneFourBSingleMatch/\gOneFourBN$ ($\gOneFourBMaxSingleKl$) & $\gOneFourBRefOneMatch/\gOneFourBN$ ($\gOneFourBMaxRefOneKl$) & $\gOneFourBMaxLZeroRel$ & $\gOneFourBLZeroFailCount/\gOneFourBN$ \\
-    \texttt{Qwen3.5-9B} (H200) & $\gOneNineBN$ & $\gOneNineBSingleMatch/\gOneNineBN$ ($\gOneNineBMaxSingleKl$) & $\gOneNineBRefOneMatch/\gOneNineBN$ ($\gOneNineBMaxRefOneKl$) & $\gOneNineBMaxLZeroRel$ & $\gOneNineBLZeroFailCount/\gOneNineBN$ \\
-    \bottomrule
-  \end{tabular}
-\end{table}
-
-\section{Per-Dataset LongBench Breakdowns}
-\label{app:exp2}
-
-\textbf{The split scores show how performance varies across tasks.}
-Tables~\ref{tab:exp2_4b}--\ref{tab:exp2_pure} give F1 with $95\%$ bootstrap intervals, \texttt{Agree-F1}, mean first-token KL with median in parentheses, JSD and refresh as a share of all document tokens. For HYPIC and page methods, \texttt{St} counts $U$ and \texttt{Conv1d}, and \texttt{Op} counts $P$. Only overwrite includes every $24$~MiB \texttt{bf16} exit in \texttt{St}. See Table~\ref{tab:ledger} and \nolinkurl{experiments/results/exp2_v2_*_rows.jsonl}.
-
-\begin{table}[!ht]
-  \centering
-  \caption{\textbf{4B transport gains vary across splits.} Qwen3.5-4B, \texttt{bfloat16} on \expTwoGpu{}, $N{=}60$ per split. Holm tests cover eight contrasts per split in HotpotQA, 2Wiki, MuSiQue order. Dense versus overwrite with a seam gives $p\qaFourBHotpotPHolmHypVsLinKv$, $p\qaFourBTwoWikiPHolmHypVsLinKv$, $p\qaFourBMusiquePHolmHypVsLinKv$. LR16 versus dense gives $p\qaFourBHotpotPHolmHypLrVsDense$, $p\qaFourBTwoWikiPHolmHypLrVsDense$, $p\qaFourBMusiquePHolmHypLrVsDense$.}
+  \caption{\textbf{4B transport gains vary across splits.} Qwen3.5-4B, \texttt{bfloat16} on \expTwoGpu{}, $N{=}60$ per split. Holm tests cover eight contrasts per split in HotpotQA, 2Wiki, MuSiQue order. Dense vs.\ overwrite gives $p\qaFourBHotpotPHolmHypVsLinKv$, $p\qaFourBTwoWikiPHolmHypVsLinKv$, $p\qaFourBMusiquePHolmHypVsLinKv$. LR16 vs.\ dense gives $p\qaFourBHotpotPHolmHypLrVsDense$, $p\qaFourBTwoWikiPHolmHypLrVsDense$, $p\qaFourBMusiquePHolmHypLrVsDense$.}
   \label{tab:exp2_4b}
-  \footnotesize
-  \setlength{\tabcolsep}{2.8pt}
+  \scriptsize
+  \setlength{\tabcolsep}{1.6pt}
   \begin{tabular}{@{}llcccccc@{}}
     \toprule
-    \textbf{Dataset} & \textbf{Arm} & \textbf{QA F1 [95\% CI]} & \textbf{Agree} & \textbf{KL (med)} & \textbf{JSD} & \textbf{Refr.} & \textbf{St / Op} \\
+    \textbf{Split} & \textbf{Arm} & \textbf{QA F1 [95\% CI]} & \textbf{Agr.} & \textbf{KL (med)} & \textbf{JSD} & \textbf{Refr.} & \textbf{St / Op} \\
     \midrule
-    \texttt{HotpotQA} & \texttt{Full-Prefill}             & $\qaFourBHotpotFullFOne$ [$\qaFourBHotpotFullCiLo, \qaFourBHotpotFullCiHi$] & $\qaFourBHotpotFullAgree$ & $0.000$ ($0.000$) & $0.000$ & $100.0\%$ & $0.00$ / $0.00$ \\
-                      & \texttt{Exit-Overw.+Seam (32)}    & $\qaFourBHotpotLinKvSeamFOne$ [$\qaFourBHotpotLinKvSeamCiLo, \qaFourBHotpotLinKvSeamCiHi$] & $\qaFourBHotpotLinKvSeamAgree$ & $\qaFourBHotpotLinKvSeamKl$ ($\qaFourBHotpotLinKvSeamKlMed$) & $\qaFourBHotpotLinKvSeamJsd$ & $\qaFourBHotpotLinKvSeamRecomp\%$ & $\qaFourBHotpotLinKvSeamSt$ / $0.00$ \\
-                      & \texttt{HYPIC-Dense ($w{=}32$)}   & $\qaFourBHotpotHypDenseFOne$ [$\qaFourBHotpotHypDenseCiLo, \qaFourBHotpotHypDenseCiHi$] & $\qaFourBHotpotHypDenseAgree$ & $\qaFourBHotpotHypDenseKl$ ($\qaFourBHotpotHypDenseKlMed$) & $\qaFourBHotpotHypDenseJsd$ & $\qaFourBHotpotHypDenseRecomp\%$ & $\qaFourBHotpotHypDenseSt$ / $\qaFourBHotpotHypDenseOp$ \\
-                      & \texttt{HYPIC-LowRank16 (32)}     & $\qaFourBHotpotHypLrFOne$ [$\qaFourBHotpotHypLrCiLo, \qaFourBHotpotHypLrCiHi$] & $\qaFourBHotpotHypLrAgree$ & $\qaFourBHotpotHypLrKl$ ($\qaFourBHotpotHypLrKlMed$) & $\qaFourBHotpotHypLrJsd$ & $\qaFourBHotpotHypLrRecomp\%$ & $\qaFourBHotpotHypLrSt$ / $\qaFourBHotpotHypLrOp$ \\
-                      & \texttt{EntryProbe-GDN (15\%)}    & $\qaFourBHotpotCbGdnFOne$ [$\qaFourBHotpotCbGdnCiLo, \qaFourBHotpotCbGdnCiHi$] & $\qaFourBHotpotCbGdnAgree$ & $\qaFourBHotpotCbGdnKl$ ($\qaFourBHotpotCbGdnKlMed$) & $\qaFourBHotpotCbGdnJsd$ & $\qaFourBHotpotCbGdnRecomp\%$ & $\qaFourBHotpotCbGdnSt$ / $\qaFourBHotpotCbGdnOp$ \\
-                      & \texttt{QuerySelect-GDN (15\%)}   & $\qaFourBHotpotQsGdnFifteenFOne$ [$\qaFourBHotpotQsGdnFifteenCiLo, \qaFourBHotpotQsGdnFifteenCiHi$] & $\qaFourBHotpotQsGdnFifteenAgree$ & $\qaFourBHotpotQsGdnFifteenKl$ ($\qaFourBHotpotQsGdnFifteenKlMed$) & $\qaFourBHotpotQsGdnFifteenJsd$ & $\qaFourBHotpotQsGdnFifteenRecomp\%$ & $\qaFourBHotpotQsGdnFifteenSt$ / $\qaFourBHotpotQsGdnFifteenOp$ \\
-                      & \texttt{QuerySelect-GDN (25\%)}   & $\qaFourBHotpotQsGdnTwentyFiveFOne$ [$\qaFourBHotpotQsGdnTwentyFiveCiLo, \qaFourBHotpotQsGdnTwentyFiveCiHi$] & $\qaFourBHotpotQsGdnTwentyFiveAgree$ & $\qaFourBHotpotQsGdnTwentyFiveKl$ ($\qaFourBHotpotQsGdnTwentyFiveKlMed$) & $\qaFourBHotpotQsGdnTwentyFiveJsd$ & $\qaFourBHotpotQsGdnTwentyFiveRecomp\%$ & $\qaFourBHotpotQsGdnTwentyFiveSt$ / $\qaFourBHotpotQsGdnTwentyFiveOp$ \\
+    \texttt{Hotpot} & \texttt{Full-Prefill}           & $\qaFourBHotpotFullFOne$ [$\qaFourBHotpotFullCiLo,\qaFourBHotpotFullCiHi$] & $\qaFourBHotpotFullAgree$ & $0.000$ ($0.000$) & $0.000$ & $100.0\%$ & $0.00$/$0.00$ \\
+                    & \texttt{Exit-Overw.+Seam (32)}  & $\qaFourBHotpotLinKvSeamFOne$ [$\qaFourBHotpotLinKvSeamCiLo,\qaFourBHotpotLinKvSeamCiHi$] & $\qaFourBHotpotLinKvSeamAgree$ & $\qaFourBHotpotLinKvSeamKl$ ($\qaFourBHotpotLinKvSeamKlMed$) & $\qaFourBHotpotLinKvSeamJsd$ & $\qaFourBHotpotLinKvSeamRecomp\%$ & $\qaFourBHotpotLinKvSeamSt$/$0.00$ \\
+                    & \texttt{HYPIC-Dense (32)}       & $\qaFourBHotpotHypDenseFOne$ [$\qaFourBHotpotHypDenseCiLo,\qaFourBHotpotHypDenseCiHi$] & $\qaFourBHotpotHypDenseAgree$ & $\qaFourBHotpotHypDenseKl$ ($\qaFourBHotpotHypDenseKlMed$) & $\qaFourBHotpotHypDenseJsd$ & $\qaFourBHotpotHypDenseRecomp\%$ & $\qaFourBHotpotHypDenseSt$/$\qaFourBHotpotHypDenseOp$ \\
+                    & \texttt{HYPIC-LR16 (32)}        & $\qaFourBHotpotHypLrFOne$ [$\qaFourBHotpotHypLrCiLo,\qaFourBHotpotHypLrCiHi$] & $\qaFourBHotpotHypLrAgree$ & $\qaFourBHotpotHypLrKl$ ($\qaFourBHotpotHypLrKlMed$) & $\qaFourBHotpotHypLrJsd$ & $\qaFourBHotpotHypLrRecomp\%$ & $\qaFourBHotpotHypLrSt$/$\qaFourBHotpotHypLrOp$ \\
+                    & \texttt{EntryProbe-GDN (15\%)}  & $\qaFourBHotpotCbGdnFOne$ [$\qaFourBHotpotCbGdnCiLo,\qaFourBHotpotCbGdnCiHi$] & $\qaFourBHotpotCbGdnAgree$ & $\qaFourBHotpotCbGdnKl$ ($\qaFourBHotpotCbGdnKlMed$) & $\qaFourBHotpotCbGdnJsd$ & $\qaFourBHotpotCbGdnRecomp\%$ & $\qaFourBHotpotCbGdnSt$/$\qaFourBHotpotCbGdnOp$ \\
+                    & \texttt{QuerySelect-GDN (15\%)} & $\qaFourBHotpotQsGdnFifteenFOne$ [$\qaFourBHotpotQsGdnFifteenCiLo,\qaFourBHotpotQsGdnFifteenCiHi$] & $\qaFourBHotpotQsGdnFifteenAgree$ & $\qaFourBHotpotQsGdnFifteenKl$ ($\qaFourBHotpotQsGdnFifteenKlMed$) & $\qaFourBHotpotQsGdnFifteenJsd$ & $\qaFourBHotpotQsGdnFifteenRecomp\%$ & $\qaFourBHotpotQsGdnFifteenSt$/$\qaFourBHotpotQsGdnFifteenOp$ \\
+                    & \texttt{QuerySelect-GDN (25\%)} & $\qaFourBHotpotQsGdnTwentyFiveFOne$ [$\qaFourBHotpotQsGdnTwentyFiveCiLo,\qaFourBHotpotQsGdnTwentyFiveCiHi$] & $\qaFourBHotpotQsGdnTwentyFiveAgree$ & $\qaFourBHotpotQsGdnTwentyFiveKl$ ($\qaFourBHotpotQsGdnTwentyFiveKlMed$) & $\qaFourBHotpotQsGdnTwentyFiveJsd$ & $\qaFourBHotpotQsGdnTwentyFiveRecomp\%$ & $\qaFourBHotpotQsGdnTwentyFiveSt$/$\qaFourBHotpotQsGdnTwentyFiveOp$ \\
     \midrule
-    \texttt{2WikiMQA} & \texttt{Full-Prefill}             & $\qaFourBTwoWikiFullFOne$ [$\qaFourBTwoWikiFullCiLo, \qaFourBTwoWikiFullCiHi$] & $\qaFourBTwoWikiFullAgree$ & $0.000$ ($0.000$) & $0.000$ & $100.0\%$ & $0.00$ / $0.00$ \\
-                      & \texttt{Exit-Overw.+Seam (32)}    & $\qaFourBTwoWikiLinKvSeamFOne$ [$\qaFourBTwoWikiLinKvSeamCiLo, \qaFourBTwoWikiLinKvSeamCiHi$] & $\qaFourBTwoWikiLinKvSeamAgree$ & $\qaFourBTwoWikiLinKvSeamKl$ ($\qaFourBTwoWikiLinKvSeamKlMed$) & $\qaFourBTwoWikiLinKvSeamJsd$ & $\qaFourBTwoWikiLinKvSeamRecomp\%$ & $\qaFourBTwoWikiLinKvSeamSt$ / $0.00$ \\
-                      & \texttt{HYPIC-Dense ($w{=}32$)}   & $\qaFourBTwoWikiHypDenseFOne$ [$\qaFourBTwoWikiHypDenseCiLo, \qaFourBTwoWikiHypDenseCiHi$] & $\qaFourBTwoWikiHypDenseAgree$ & $\qaFourBTwoWikiHypDenseKl$ ($\qaFourBTwoWikiHypDenseKlMed$) & $\qaFourBTwoWikiHypDenseJsd$ & $\qaFourBTwoWikiHypDenseRecomp\%$ & $\qaFourBTwoWikiHypDenseSt$ / $\qaFourBTwoWikiHypDenseOp$ \\
-                      & \texttt{HYPIC-LowRank16 (32)}     & $\qaFourBTwoWikiHypLrFOne$ [$\qaFourBTwoWikiHypLrCiLo, \qaFourBTwoWikiHypLrCiHi$] & $\qaFourBTwoWikiHypLrAgree$ & $\qaFourBTwoWikiHypLrKl$ ($\qaFourBTwoWikiHypLrKlMed$) & $\qaFourBTwoWikiHypLrJsd$ & $\qaFourBTwoWikiHypLrRecomp\%$ & $\qaFourBTwoWikiHypLrSt$ / $\qaFourBTwoWikiHypLrOp$ \\
-                      & \texttt{EntryProbe-GDN (15\%)}    & $\qaFourBTwoWikiCbGdnFOne$ [$\qaFourBTwoWikiCbGdnCiLo, \qaFourBTwoWikiCbGdnCiHi$] & $\qaFourBTwoWikiCbGdnAgree$ & $\qaFourBTwoWikiCbGdnKl$ ($\qaFourBTwoWikiCbGdnKlMed$) & $\qaFourBTwoWikiCbGdnJsd$ & $\qaFourBTwoWikiCbGdnRecomp\%$ & $\qaFourBTwoWikiCbGdnSt$ / $\qaFourBTwoWikiCbGdnOp$ \\
-                      & \texttt{QuerySelect-GDN (15\%)}   & $\qaFourBTwoWikiQsGdnFifteenFOne$ [$\qaFourBTwoWikiQsGdnFifteenCiLo, \qaFourBTwoWikiQsGdnFifteenCiHi$] & $\qaFourBTwoWikiQsGdnFifteenAgree$ & $\qaFourBTwoWikiQsGdnFifteenKl$ ($\qaFourBTwoWikiQsGdnFifteenKlMed$) & $\qaFourBTwoWikiQsGdnFifteenJsd$ & $\qaFourBTwoWikiQsGdnFifteenRecomp\%$ & $\qaFourBTwoWikiQsGdnFifteenSt$ / $\qaFourBTwoWikiQsGdnFifteenOp$ \\
-                      & \texttt{QuerySelect-GDN (25\%)}   & $\qaFourBTwoWikiQsGdnTwentyFiveFOne$ [$\qaFourBTwoWikiQsGdnTwentyFiveCiLo, \qaFourBTwoWikiQsGdnTwentyFiveCiHi$] & $\qaFourBTwoWikiQsGdnTwentyFiveAgree$ & $\qaFourBTwoWikiQsGdnTwentyFiveKl$ ($\qaFourBTwoWikiQsGdnTwentyFiveKlMed$) & $\qaFourBTwoWikiQsGdnTwentyFiveJsd$ & $\qaFourBTwoWikiQsGdnTwentyFiveRecomp\%$ & $\qaFourBTwoWikiQsGdnTwentyFiveSt$ / $\qaFourBTwoWikiQsGdnTwentyFiveOp$ \\
+    \texttt{2Wiki}  & \texttt{Full-Prefill}           & $\qaFourBTwoWikiFullFOne$ [$\qaFourBTwoWikiFullCiLo,\qaFourBTwoWikiFullCiHi$] & $\qaFourBTwoWikiFullAgree$ & $0.000$ ($0.000$) & $0.000$ & $100.0\%$ & $0.00$/$0.00$ \\
+                    & \texttt{Exit-Overw.+Seam (32)}  & $\qaFourBTwoWikiLinKvSeamFOne$ [$\qaFourBTwoWikiLinKvSeamCiLo,\qaFourBTwoWikiLinKvSeamCiHi$] & $\qaFourBTwoWikiLinKvSeamAgree$ & $\qaFourBTwoWikiLinKvSeamKl$ ($\qaFourBTwoWikiLinKvSeamKlMed$) & $\qaFourBTwoWikiLinKvSeamJsd$ & $\qaFourBTwoWikiLinKvSeamRecomp\%$ & $\qaFourBTwoWikiLinKvSeamSt$/$0.00$ \\
+                    & \texttt{HYPIC-Dense (32)}       & $\qaFourBTwoWikiHypDenseFOne$ [$\qaFourBTwoWikiHypDenseCiLo,\qaFourBTwoWikiHypDenseCiHi$] & $\qaFourBTwoWikiHypDenseAgree$ & $\qaFourBTwoWikiHypDenseKl$ ($\qaFourBTwoWikiHypDenseKlMed$) & $\qaFourBTwoWikiHypDenseJsd$ & $\qaFourBTwoWikiHypDenseRecomp\%$ & $\qaFourBTwoWikiHypDenseSt$/$\qaFourBTwoWikiHypDenseOp$ \\
+                    & \texttt{HYPIC-LR16 (32)}        & $\qaFourBTwoWikiHypLrFOne$ [$\qaFourBTwoWikiHypLrCiLo,\qaFourBTwoWikiHypLrCiHi$] & $\qaFourBTwoWikiHypLrAgree$ & $\qaFourBTwoWikiHypLrKl$ ($\qaFourBTwoWikiHypLrKlMed$) & $\qaFourBTwoWikiHypLrJsd$ & $\qaFourBTwoWikiHypLrRecomp\%$ & $\qaFourBTwoWikiHypLrSt$/$\qaFourBTwoWikiHypLrOp$ \\
+                    & \texttt{EntryProbe-GDN (15\%)}  & $\qaFourBTwoWikiCbGdnFOne$ [$\qaFourBTwoWikiCbGdnCiLo,\qaFourBTwoWikiCbGdnCiHi$] & $\qaFourBTwoWikiCbGdnAgree$ & $\qaFourBTwoWikiCbGdnKl$ ($\qaFourBTwoWikiCbGdnKlMed$) & $\qaFourBTwoWikiCbGdnJsd$ & $\qaFourBTwoWikiCbGdnRecomp\%$ & $\qaFourBTwoWikiCbGdnSt$/$\qaFourBTwoWikiCbGdnOp$ \\
+                    & \texttt{QuerySelect-GDN (15\%)} & $\qaFourBTwoWikiQsGdnFifteenFOne$ [$\qaFourBTwoWikiQsGdnFifteenCiLo,\qaFourBTwoWikiQsGdnFifteenCiHi$] & $\qaFourBTwoWikiQsGdnFifteenAgree$ & $\qaFourBTwoWikiQsGdnFifteenKl$ ($\qaFourBTwoWikiQsGdnFifteenKlMed$) & $\qaFourBTwoWikiQsGdnFifteenJsd$ & $\qaFourBTwoWikiQsGdnFifteenRecomp\%$ & $\qaFourBTwoWikiQsGdnFifteenSt$/$\qaFourBTwoWikiQsGdnFifteenOp$ \\
+                    & \texttt{QuerySelect-GDN (25\%)} & $\qaFourBTwoWikiQsGdnTwentyFiveFOne$ [$\qaFourBTwoWikiQsGdnTwentyFiveCiLo,\qaFourBTwoWikiQsGdnTwentyFiveCiHi$] & $\qaFourBTwoWikiQsGdnTwentyFiveAgree$ & $\qaFourBTwoWikiQsGdnTwentyFiveKl$ ($\qaFourBTwoWikiQsGdnTwentyFiveKlMed$) & $\qaFourBTwoWikiQsGdnTwentyFiveJsd$ & $\qaFourBTwoWikiQsGdnTwentyFiveRecomp\%$ & $\qaFourBTwoWikiQsGdnTwentyFiveSt$/$\qaFourBTwoWikiQsGdnTwentyFiveOp$ \\
     \midrule
-    \texttt{MuSiQue}  & \texttt{Full-Prefill}             & $\qaFourBMusiqueFullFOne$ [$\qaFourBMusiqueFullCiLo, \qaFourBMusiqueFullCiHi$] & $\qaFourBMusiqueFullAgree$ & $0.000$ ($0.000$) & $0.000$ & $100.0\%$ & $0.00$ / $0.00$ \\
-                      & \texttt{Exit-Overw.+Seam (32)}    & $\qaFourBMusiqueLinKvSeamFOne$ [$\qaFourBMusiqueLinKvSeamCiLo, \qaFourBMusiqueLinKvSeamCiHi$] & $\qaFourBMusiqueLinKvSeamAgree$ & $\qaFourBMusiqueLinKvSeamKl$ ($\qaFourBMusiqueLinKvSeamKlMed$) & $\qaFourBMusiqueLinKvSeamJsd$ & $\qaFourBMusiqueLinKvSeamRecomp\%$ & $\qaFourBMusiqueLinKvSeamSt$ / $0.00$ \\
-                      & \texttt{HYPIC-Dense ($w{=}32$)}   & $\qaFourBMusiqueHypDenseFOne$ [$\qaFourBMusiqueHypDenseCiLo, \qaFourBMusiqueHypDenseCiHi$] & $\qaFourBMusiqueHypDenseAgree$ & $\qaFourBMusiqueHypDenseKl$ ($\qaFourBMusiqueHypDenseKlMed$) & $\qaFourBMusiqueHypDenseJsd$ & $\qaFourBMusiqueHypDenseRecomp\%$ & $\qaFourBMusiqueHypDenseSt$ / $\qaFourBMusiqueHypDenseOp$ \\
-                      & \texttt{HYPIC-LowRank16 (32)}     & $\qaFourBMusiqueHypLrFOne$ [$\qaFourBMusiqueHypLrCiLo, \qaFourBMusiqueHypLrCiHi$] & $\qaFourBMusiqueHypLrAgree$ & $\qaFourBMusiqueHypLrKl$ ($\qaFourBMusiqueHypLrKlMed$) & $\qaFourBMusiqueHypLrJsd$ & $\qaFourBMusiqueHypLrRecomp\%$ & $\qaFourBMusiqueHypLrSt$ / $\qaFourBMusiqueHypLrOp$ \\
-                      & \texttt{EntryProbe-GDN (15\%)}    & $\qaFourBMusiqueCbGdnFOne$ [$\qaFourBMusiqueCbGdnCiLo, \qaFourBMusiqueCbGdnCiHi$] & $\qaFourBMusiqueCbGdnAgree$ & $\qaFourBMusiqueCbGdnKl$ ($\qaFourBMusiqueCbGdnKlMed$) & $\qaFourBMusiqueCbGdnJsd$ & $\qaFourBMusiqueCbGdnRecomp\%$ & $\qaFourBMusiqueCbGdnSt$ / $\qaFourBMusiqueCbGdnOp$ \\
-                      & \texttt{QuerySelect-GDN (15\%)}   & $\qaFourBMusiqueQsGdnFifteenFOne$ [$\qaFourBMusiqueQsGdnFifteenCiLo, \qaFourBMusiqueQsGdnFifteenCiHi$] & $\qaFourBMusiqueQsGdnFifteenAgree$ & $\qaFourBMusiqueQsGdnFifteenKl$ ($\qaFourBMusiqueQsGdnFifteenKlMed$) & $\qaFourBMusiqueQsGdnFifteenJsd$ & $\qaFourBMusiqueQsGdnFifteenRecomp\%$ & $\qaFourBMusiqueQsGdnFifteenSt$ / $\qaFourBMusiqueQsGdnFifteenOp$ \\
-                      & \texttt{QuerySelect-GDN (25\%)}   & $\qaFourBMusiqueQsGdnTwentyFiveFOne$ [$\qaFourBMusiqueQsGdnTwentyFiveCiLo, \qaFourBMusiqueQsGdnTwentyFiveCiHi$] & $\qaFourBMusiqueQsGdnTwentyFiveAgree$ & $\qaFourBMusiqueQsGdnTwentyFiveKl$ ($\qaFourBMusiqueQsGdnTwentyFiveKlMed$) & $\qaFourBMusiqueQsGdnTwentyFiveJsd$ & $\qaFourBMusiqueQsGdnTwentyFiveRecomp\%$ & $\qaFourBMusiqueQsGdnTwentyFiveSt$ / $\qaFourBMusiqueQsGdnTwentyFiveOp$ \\
+    \texttt{MuSiQue}& \texttt{Full-Prefill}           & $\qaFourBMusiqueFullFOne$ [$\qaFourBMusiqueFullCiLo,\qaFourBMusiqueFullCiHi$] & $\qaFourBMusiqueFullAgree$ & $0.000$ ($0.000$) & $0.000$ & $100.0\%$ & $0.00$/$0.00$ \\
+                    & \texttt{Exit-Overw.+Seam (32)}  & $\qaFourBMusiqueLinKvSeamFOne$ [$\qaFourBMusiqueLinKvSeamCiLo,\qaFourBMusiqueLinKvSeamCiHi$] & $\qaFourBMusiqueLinKvSeamAgree$ & $\qaFourBMusiqueLinKvSeamKl$ ($\qaFourBMusiqueLinKvSeamKlMed$) & $\qaFourBMusiqueLinKvSeamJsd$ & $\qaFourBMusiqueLinKvSeamRecomp\%$ & $\qaFourBMusiqueLinKvSeamSt$/$0.00$ \\
+                    & \texttt{HYPIC-Dense (32)}       & $\qaFourBMusiqueHypDenseFOne$ [$\qaFourBMusiqueHypDenseCiLo,\qaFourBMusiqueHypDenseCiHi$] & $\qaFourBMusiqueHypDenseAgree$ & $\qaFourBMusiqueHypDenseKl$ ($\qaFourBMusiqueHypDenseKlMed$) & $\qaFourBMusiqueHypDenseJsd$ & $\qaFourBMusiqueHypDenseRecomp\%$ & $\qaFourBMusiqueHypDenseSt$/$\qaFourBMusiqueHypDenseOp$ \\
+                    & \texttt{HYPIC-LR16 (32)}        & $\qaFourBMusiqueHypLrFOne$ [$\qaFourBMusiqueHypLrCiLo,\qaFourBMusiqueHypLrCiHi$] & $\qaFourBMusiqueHypLrAgree$ & $\qaFourBMusiqueHypLrKl$ ($\qaFourBMusiqueHypLrKlMed$) & $\qaFourBMusiqueHypLrJsd$ & $\qaFourBMusiqueHypLrRecomp\%$ & $\qaFourBMusiqueHypLrSt$/$\qaFourBMusiqueHypLrOp$ \\
+                    & \texttt{EntryProbe-GDN (15\%)}  & $\qaFourBMusiqueCbGdnFOne$ [$\qaFourBMusiqueCbGdnCiLo,\qaFourBMusiqueCbGdnCiHi$] & $\qaFourBMusiqueCbGdnAgree$ & $\qaFourBMusiqueCbGdnKl$ ($\qaFourBMusiqueCbGdnKlMed$) & $\qaFourBMusiqueCbGdnJsd$ & $\qaFourBMusiqueCbGdnRecomp\%$ & $\qaFourBMusiqueCbGdnSt$/$\qaFourBMusiqueCbGdnOp$ \\
+                    & \texttt{QuerySelect-GDN (15\%)} & $\qaFourBMusiqueQsGdnFifteenFOne$ [$\qaFourBMusiqueQsGdnFifteenCiLo,\qaFourBMusiqueQsGdnFifteenCiHi$] & $\qaFourBMusiqueQsGdnFifteenAgree$ & $\qaFourBMusiqueQsGdnFifteenKl$ ($\qaFourBMusiqueQsGdnFifteenKlMed$) & $\qaFourBMusiqueQsGdnFifteenJsd$ & $\qaFourBMusiqueQsGdnFifteenRecomp\%$ & $\qaFourBMusiqueQsGdnFifteenSt$/$\qaFourBMusiqueQsGdnFifteenOp$ \\
+                    & \texttt{QuerySelect-GDN (25\%)} & $\qaFourBMusiqueQsGdnTwentyFiveFOne$ [$\qaFourBMusiqueQsGdnTwentyFiveCiLo,\qaFourBMusiqueQsGdnTwentyFiveCiHi$] & $\qaFourBMusiqueQsGdnTwentyFiveAgree$ & $\qaFourBMusiqueQsGdnTwentyFiveKl$ ($\qaFourBMusiqueQsGdnTwentyFiveKlMed$) & $\qaFourBMusiqueQsGdnTwentyFiveJsd$ & $\qaFourBMusiqueQsGdnTwentyFiveRecomp\%$ & $\qaFourBMusiqueQsGdnTwentyFiveSt$/$\qaFourBMusiqueQsGdnTwentyFiveOp$ \\
     \bottomrule
   \end{tabular}
 \end{table}
 
 \begin{table}[!ht]
   \centering
-  \caption{\textbf{The pooled 9B Q15 gain over overwrite does not survive correction within any split.} Qwen3.5-9B, \texttt{bfloat16} on \expTwoGpu{}, $N{=}60$ and eight contrasts per split. For \texttt{QuerySelect-GDN} at $15\%$ versus \texttt{Exit-Overwrite+Seam}, raw and Holm $p$-values are $p\qaNineBHotpotPRawQsVsLinKv$ and $p\qaNineBHotpotPHolmQsVsLinKv$ on HotpotQA, $p\qaNineBTwoWikiPRawQsVsLinKv$ and $p\qaNineBTwoWikiPHolmQsVsLinKv$ on 2Wiki, and $p\qaNineBMusiquePRawQsVsLinKv$ and $p\qaNineBMusiquePHolmQsVsLinKv$ on MuSiQue.}
+  \caption{\textbf{The pooled 9B Q15 gain over overwrite does not survive correction within any split.} Qwen3.5-9B, \texttt{bfloat16} on \expTwoGpu{}, $N{=}60$ and eight contrasts per split. For \texttt{QuerySelect-GDN (15\%)} vs.\ \texttt{Exit-Overwrite+Seam}, raw/Holm $p$ are $p\qaNineBHotpotPRawQsVsLinKv$/$p\qaNineBHotpotPHolmQsVsLinKv$ (Hotpot), $p\qaNineBTwoWikiPRawQsVsLinKv$/$p\qaNineBTwoWikiPHolmQsVsLinKv$ (2Wiki), and $p\qaNineBMusiquePRawQsVsLinKv$/$p\qaNineBMusiquePHolmQsVsLinKv$ (MuSiQue).}
   \label{tab:exp2_9b}
-  \footnotesize
-  \setlength{\tabcolsep}{2.8pt}
+  \scriptsize
+  \setlength{\tabcolsep}{1.6pt}
   \begin{tabular}{@{}llcccccc@{}}
     \toprule
-    \textbf{Dataset} & \textbf{Arm} & \textbf{QA F1 [95\% CI]} & \textbf{Agree} & \textbf{KL (med)} & \textbf{JSD} & \textbf{Refr.} & \textbf{St / Op} \\
+    \textbf{Split} & \textbf{Arm} & \textbf{QA F1 [95\% CI]} & \textbf{Agr.} & \textbf{KL (med)} & \textbf{JSD} & \textbf{Refr.} & \textbf{St / Op} \\
     \midrule
-    \texttt{HotpotQA} & \texttt{Full-Prefill}             & $\qaNineBHotpotFullFOne$ [$\qaNineBHotpotFullCiLo, \qaNineBHotpotFullCiHi$] & $\qaNineBHotpotFullAgree$ & $0.000$ ($0.000$) & $0.000$ & $100.0\%$ & $0.00$ / $0.00$ \\
-                      & \texttt{Exit-Overw.+Seam (32)}    & $\qaNineBHotpotLinKvSeamFOne$ [$\qaNineBHotpotLinKvSeamCiLo, \qaNineBHotpotLinKvSeamCiHi$] & $\qaNineBHotpotLinKvSeamAgree$ & $\qaNineBHotpotLinKvSeamKl$ ($\qaNineBHotpotLinKvSeamKlMed$) & $\qaNineBHotpotLinKvSeamJsd$ & $\qaNineBHotpotLinKvSeamRecomp\%$ & $\qaNineBHotpotLinKvSeamSt$ / $0.00$ \\
-                      & \texttt{HYPIC-Dense ($w{=}32$)}   & $\qaNineBHotpotHypDenseFOne$ [$\qaNineBHotpotHypDenseCiLo, \qaNineBHotpotHypDenseCiHi$] & $\qaNineBHotpotHypDenseAgree$ & $\qaNineBHotpotHypDenseKl$ ($\qaNineBHotpotHypDenseKlMed$) & $\qaNineBHotpotHypDenseJsd$ & $\qaNineBHotpotHypDenseRecomp\%$ & $\qaNineBHotpotHypDenseSt$ / $\qaNineBHotpotHypDenseOp$ \\
-                      & \texttt{HYPIC-LowRank16 (32)}     & $\qaNineBHotpotHypLrFOne$ [$\qaNineBHotpotHypLrCiLo, \qaNineBHotpotHypLrCiHi$] & $\qaNineBHotpotHypLrAgree$ & $\qaNineBHotpotHypLrKl$ ($\qaNineBHotpotHypLrKlMed$) & $\qaNineBHotpotHypLrJsd$ & $\qaNineBHotpotHypLrRecomp\%$ & $\qaNineBHotpotHypLrSt$ / $\qaNineBHotpotHypLrOp$ \\
-                      & \texttt{EntryProbe-GDN (15\%)}    & $\qaNineBHotpotCbGdnFOne$ [$\qaNineBHotpotCbGdnCiLo, \qaNineBHotpotCbGdnCiHi$] & $\qaNineBHotpotCbGdnAgree$ & $\qaNineBHotpotCbGdnKl$ ($\qaNineBHotpotCbGdnKlMed$) & $\qaNineBHotpotCbGdnJsd$ & $\qaNineBHotpotCbGdnRecomp\%$ & $\qaNineBHotpotCbGdnSt$ / $\qaNineBHotpotCbGdnOp$ \\
-                      & \texttt{QuerySelect-GDN (15\%)}   & $\qaNineBHotpotQsGdnFifteenFOne$ [$\qaNineBHotpotQsGdnFifteenCiLo, \qaNineBHotpotQsGdnFifteenCiHi$] & $\qaNineBHotpotQsGdnFifteenAgree$ & $\qaNineBHotpotQsGdnFifteenKl$ ($\qaNineBHotpotQsGdnFifteenKlMed$) & $\qaNineBHotpotQsGdnFifteenJsd$ & $\qaNineBHotpotQsGdnFifteenRecomp\%$ & $\qaNineBHotpotQsGdnFifteenSt$ / $\qaNineBHotpotQsGdnFifteenOp$ \\
-                      & \texttt{QuerySelect-GDN (25\%)}   & $\qaNineBHotpotQsGdnTwentyFiveFOne$ [$\qaNineBHotpotQsGdnTwentyFiveCiLo, \qaNineBHotpotQsGdnTwentyFiveCiHi$] & $\qaNineBHotpotQsGdnTwentyFiveAgree$ & $\qaNineBHotpotQsGdnTwentyFiveKl$ ($\qaNineBHotpotQsGdnTwentyFiveKlMed$) & $\qaNineBHotpotQsGdnTwentyFiveJsd$ & $\qaNineBHotpotQsGdnTwentyFiveRecomp\%$ & $\qaNineBHotpotQsGdnTwentyFiveSt$ / $\qaNineBHotpotQsGdnTwentyFiveOp$ \\
+    \texttt{Hotpot} & \texttt{Full-Prefill}           & $\qaNineBHotpotFullFOne$ [$\qaNineBHotpotFullCiLo,\qaNineBHotpotFullCiHi$] & $\qaNineBHotpotFullAgree$ & $0.000$ ($0.000$) & $0.000$ & $100.0\%$ & $0.00$/$0.00$ \\
+                    & \texttt{Exit-Overw.+Seam (32)}  & $\qaNineBHotpotLinKvSeamFOne$ [$\qaNineBHotpotLinKvSeamCiLo,\qaNineBHotpotLinKvSeamCiHi$] & $\qaNineBHotpotLinKvSeamAgree$ & $\qaNineBHotpotLinKvSeamKl$ ($\qaNineBHotpotLinKvSeamKlMed$) & $\qaNineBHotpotLinKvSeamJsd$ & $\qaNineBHotpotLinKvSeamRecomp\%$ & $\qaNineBHotpotLinKvSeamSt$/$0.00$ \\
+                    & \texttt{HYPIC-Dense (32)}       & $\qaNineBHotpotHypDenseFOne$ [$\qaNineBHotpotHypDenseCiLo,\qaNineBHotpotHypDenseCiHi$] & $\qaNineBHotpotHypDenseAgree$ & $\qaNineBHotpotHypDenseKl$ ($\qaNineBHotpotHypDenseKlMed$) & $\qaNineBHotpotHypDenseJsd$ & $\qaNineBHotpotHypDenseRecomp\%$ & $\qaNineBHotpotHypDenseSt$/$\qaNineBHotpotHypDenseOp$ \\
+                    & \texttt{HYPIC-LR16 (32)}        & $\qaNineBHotpotHypLrFOne$ [$\qaNineBHotpotHypLrCiLo,\qaNineBHotpotHypLrCiHi$] & $\qaNineBHotpotHypLrAgree$ & $\qaNineBHotpotHypLrKl$ ($\qaNineBHotpotHypLrKlMed$) & $\qaNineBHotpotHypLrJsd$ & $\qaNineBHotpotHypLrRecomp\%$ & $\qaNineBHotpotHypLrSt$/$\qaNineBHotpotHypLrOp$ \\
+                    & \texttt{EntryProbe-GDN (15\%)}  & $\qaNineBHotpotCbGdnFOne$ [$\qaNineBHotpotCbGdnCiLo,\qaNineBHotpotCbGdnCiHi$] & $\qaNineBHotpotCbGdnAgree$ & $\qaNineBHotpotCbGdnKl$ ($\qaNineBHotpotCbGdnKlMed$) & $\qaNineBHotpotCbGdnJsd$ & $\qaNineBHotpotCbGdnRecomp\%$ & $\qaNineBHotpotCbGdnSt$/$\qaNineBHotpotCbGdnOp$ \\
+                    & \texttt{QuerySelect-GDN (15\%)} & $\qaNineBHotpotQsGdnFifteenFOne$ [$\qaNineBHotpotQsGdnFifteenCiLo,\qaNineBHotpotQsGdnFifteenCiHi$] & $\qaNineBHotpotQsGdnFifteenAgree$ & $\qaNineBHotpotQsGdnFifteenKl$ ($\qaNineBHotpotQsGdnFifteenKlMed$) & $\qaNineBHotpotQsGdnFifteenJsd$ & $\qaNineBHotpotQsGdnFifteenRecomp\%$ & $\qaNineBHotpotQsGdnFifteenSt$/$\qaNineBHotpotQsGdnFifteenOp$ \\
+                    & \texttt{QuerySelect-GDN (25\%)} & $\qaNineBHotpotQsGdnTwentyFiveFOne$ [$\qaNineBHotpotQsGdnTwentyFiveCiLo,\qaNineBHotpotQsGdnTwentyFiveCiHi$] & $\qaNineBHotpotQsGdnTwentyFiveAgree$ & $\qaNineBHotpotQsGdnTwentyFiveKl$ ($\qaNineBHotpotQsGdnTwentyFiveKlMed$) & $\qaNineBHotpotQsGdnTwentyFiveJsd$ & $\qaNineBHotpotQsGdnTwentyFiveRecomp\%$ & $\qaNineBHotpotQsGdnTwentyFiveSt$/$\qaNineBHotpotQsGdnTwentyFiveOp$ \\
     \midrule
-    \texttt{2WikiMQA} & \texttt{Full-Prefill}             & $\qaNineBTwoWikiFullFOne$ [$\qaNineBTwoWikiFullCiLo, \qaNineBTwoWikiFullCiHi$] & $\qaNineBTwoWikiFullAgree$ & $0.000$ ($0.000$) & $0.000$ & $100.0\%$ & $0.00$ / $0.00$ \\
-                      & \texttt{Exit-Overw.+Seam (32)}    & $\qaNineBTwoWikiLinKvSeamFOne$ [$\qaNineBTwoWikiLinKvSeamCiLo, \qaNineBTwoWikiLinKvSeamCiHi$] & $\qaNineBTwoWikiLinKvSeamAgree$ & $\qaNineBTwoWikiLinKvSeamKl$ ($\qaNineBTwoWikiLinKvSeamKlMed$) & $\qaNineBTwoWikiLinKvSeamJsd$ & $\qaNineBTwoWikiLinKvSeamRecomp\%$ & $\qaNineBTwoWikiLinKvSeamSt$ / $0.00$ \\
-                      & \texttt{HYPIC-Dense ($w{=}32$)}   & $\qaNineBTwoWikiHypDenseFOne$ [$\qaNineBTwoWikiHypDenseCiLo, \qaNineBTwoWikiHypDenseCiHi$] & $\qaNineBTwoWikiHypDenseAgree$ & $\qaNineBTwoWikiHypDenseKl$ ($\qaNineBTwoWikiHypDenseKlMed$) & $\qaNineBTwoWikiHypDenseJsd$ & $\qaNineBTwoWikiHypDenseRecomp\%$ & $\qaNineBTwoWikiHypDenseSt$ / $\qaNineBTwoWikiHypDenseOp$ \\
-                      & \texttt{HYPIC-LowRank16 (32)}     & $\qaNineBTwoWikiHypLrFOne$ [$\qaNineBTwoWikiHypLrCiLo, \qaNineBTwoWikiHypLrCiHi$] & $\qaNineBTwoWikiHypLrAgree$ & $\qaNineBTwoWikiHypLrKl$ ($\qaNineBTwoWikiHypLrKlMed$) & $\qaNineBTwoWikiHypLrJsd$ & $\qaNineBTwoWikiHypLrRecomp\%$ & $\qaNineBTwoWikiHypLrSt$ / $\qaNineBTwoWikiHypLrOp$ \\
-                      & \texttt{EntryProbe-GDN (15\%)}    & $\qaNineBTwoWikiCbGdnFOne$ [$\qaNineBTwoWikiCbGdnCiLo, \qaNineBTwoWikiCbGdnCiHi$] & $\qaNineBTwoWikiCbGdnAgree$ & $\qaNineBTwoWikiCbGdnKl$ ($\qaNineBTwoWikiCbGdnKlMed$) & $\qaNineBTwoWikiCbGdnJsd$ & $\qaNineBTwoWikiCbGdnRecomp\%$ & $\qaNineBTwoWikiCbGdnSt$ / $\qaNineBTwoWikiCbGdnOp$ \\
-                      & \texttt{QuerySelect-GDN (15\%)}   & $\qaNineBTwoWikiQsGdnFifteenFOne$ [$\qaNineBTwoWikiQsGdnFifteenCiLo, \qaNineBTwoWikiQsGdnFifteenCiHi$] & $\qaNineBTwoWikiQsGdnFifteenAgree$ & $\qaNineBTwoWikiQsGdnFifteenKl$ ($\qaNineBTwoWikiQsGdnFifteenKlMed$) & $\qaNineBTwoWikiQsGdnFifteenJsd$ & $\qaNineBTwoWikiQsGdnFifteenRecomp\%$ & $\qaNineBTwoWikiQsGdnFifteenSt$ / $\qaNineBTwoWikiQsGdnFifteenOp$ \\
-                      & \texttt{QuerySelect-GDN (25\%)}   & $\qaNineBTwoWikiQsGdnTwentyFiveFOne$ [$\qaNineBTwoWikiQsGdnTwentyFiveCiLo, \qaNineBTwoWikiQsGdnTwentyFiveCiHi$] & $\qaNineBTwoWikiQsGdnTwentyFiveAgree$ & $\qaNineBTwoWikiQsGdnTwentyFiveKl$ ($\qaNineBTwoWikiQsGdnTwentyFiveKlMed$) & $\qaNineBTwoWikiQsGdnTwentyFiveJsd$ & $\qaNineBTwoWikiQsGdnTwentyFiveRecomp\%$ & $\qaNineBTwoWikiQsGdnTwentyFiveSt$ / $\qaNineBTwoWikiQsGdnTwentyFiveOp$ \\
+    \texttt{2Wiki}  & \texttt{Full-Prefill}           & $\qaNineBTwoWikiFullFOne$ [$\qaNineBTwoWikiFullCiLo,\qaNineBTwoWikiFullCiHi$] & $\qaNineBTwoWikiFullAgree$ & $0.000$ ($0.000$) & $0.000$ & $100.0\%$ & $0.00$/$0.00$ \\
+                    & \texttt{Exit-Overw.+Seam (32)}  & $\qaNineBTwoWikiLinKvSeamFOne$ [$\qaNineBTwoWikiLinKvSeamCiLo,\qaNineBTwoWikiLinKvSeamCiHi$] & $\qaNineBTwoWikiLinKvSeamAgree$ & $\qaNineBTwoWikiLinKvSeamKl$ ($\qaNineBTwoWikiLinKvSeamKlMed$) & $\qaNineBTwoWikiLinKvSeamJsd$ & $\qaNineBTwoWikiLinKvSeamRecomp\%$ & $\qaNineBTwoWikiLinKvSeamSt$/$0.00$ \\
+                    & \texttt{HYPIC-Dense (32)}       & $\qaNineBTwoWikiHypDenseFOne$ [$\qaNineBTwoWikiHypDenseCiLo,\qaNineBTwoWikiHypDenseCiHi$] & $\qaNineBTwoWikiHypDenseAgree$ & $\qaNineBTwoWikiHypDenseKl$ ($\qaNineBTwoWikiHypDenseKlMed$) & $\qaNineBTwoWikiHypDenseJsd$ & $\qaNineBTwoWikiHypDenseRecomp\%$ & $\qaNineBTwoWikiHypDenseSt$/$\qaNineBTwoWikiHypDenseOp$ \\
+                    & \texttt{HYPIC-LR16 (32)}        & $\qaNineBTwoWikiHypLrFOne$ [$\qaNineBTwoWikiHypLrCiLo,\qaNineBTwoWikiHypLrCiHi$] & $\qaNineBTwoWikiHypLrAgree$ & $\qaNineBTwoWikiHypLrKl$ ($\qaNineBTwoWikiHypLrKlMed$) & $\qaNineBTwoWikiHypLrJsd$ & $\qaNineBTwoWikiHypLrRecomp\%$ & $\qaNineBTwoWikiHypLrSt$/$\qaNineBTwoWikiHypLrOp$ \\
+                    & \texttt{EntryProbe-GDN (15\%)}  & $\qaNineBTwoWikiCbGdnFOne$ [$\qaNineBTwoWikiCbGdnCiLo,\qaNineBTwoWikiCbGdnCiHi$] & $\qaNineBTwoWikiCbGdnAgree$ & $\qaNineBTwoWikiCbGdnKl$ ($\qaNineBTwoWikiCbGdnKlMed$) & $\qaNineBTwoWikiCbGdnJsd$ & $\qaNineBTwoWikiCbGdnRecomp\%$ & $\qaNineBTwoWikiCbGdnSt$/$\qaNineBTwoWikiCbGdnOp$ \\
+                    & \texttt{QuerySelect-GDN (15\%)} & $\qaNineBTwoWikiQsGdnFifteenFOne$ [$\qaNineBTwoWikiQsGdnFifteenCiLo,\qaNineBTwoWikiQsGdnFifteenCiHi$] & $\qaNineBTwoWikiQsGdnFifteenAgree$ & $\qaNineBTwoWikiQsGdnFifteenKl$ ($\qaNineBTwoWikiQsGdnFifteenKlMed$) & $\qaNineBTwoWikiQsGdnFifteenJsd$ & $\qaNineBTwoWikiQsGdnFifteenRecomp\%$ & $\qaNineBTwoWikiQsGdnFifteenSt$/$\qaNineBTwoWikiQsGdnFifteenOp$ \\
+                    & \texttt{QuerySelect-GDN (25\%)} & $\qaNineBTwoWikiQsGdnTwentyFiveFOne$ [$\qaNineBTwoWikiQsGdnTwentyFiveCiLo,\qaNineBTwoWikiQsGdnTwentyFiveCiHi$] & $\qaNineBTwoWikiQsGdnTwentyFiveAgree$ & $\qaNineBTwoWikiQsGdnTwentyFiveKl$ ($\qaNineBTwoWikiQsGdnTwentyFiveKlMed$) & $\qaNineBTwoWikiQsGdnTwentyFiveJsd$ & $\qaNineBTwoWikiQsGdnTwentyFiveRecomp\%$ & $\qaNineBTwoWikiQsGdnTwentyFiveSt$/$\qaNineBTwoWikiQsGdnTwentyFiveOp$ \\
     \midrule
-    \texttt{MuSiQue}  & \texttt{Full-Prefill}             & $\qaNineBMusiqueFullFOne$ [$\qaNineBMusiqueFullCiLo, \qaNineBMusiqueFullCiHi$] & $\qaNineBMusiqueFullAgree$ & $0.000$ ($0.000$) & $0.000$ & $100.0\%$ & $0.00$ / $0.00$ \\
-                      & \texttt{Exit-Overw.+Seam (32)}    & $\qaNineBMusiqueLinKvSeamFOne$ [$\qaNineBMusiqueLinKvSeamCiLo, \qaNineBMusiqueLinKvSeamCiHi$] & $\qaNineBMusiqueLinKvSeamAgree$ & $\qaNineBMusiqueLinKvSeamKl$ ($\qaNineBMusiqueLinKvSeamKlMed$) & $\qaNineBMusiqueLinKvSeamJsd$ & $\qaNineBMusiqueLinKvSeamRecomp\%$ & $\qaNineBMusiqueLinKvSeamSt$ / $0.00$ \\
-                      & \texttt{HYPIC-Dense ($w{=}32$)}   & $\qaNineBMusiqueHypDenseFOne$ [$\qaNineBMusiqueHypDenseCiLo, \qaNineBMusiqueHypDenseCiHi$] & $\qaNineBMusiqueHypDenseAgree$ & $\qaNineBMusiqueHypDenseKl$ ($\qaNineBMusiqueHypDenseKlMed$) & $\qaNineBMusiqueHypDenseJsd$ & $\qaNineBMusiqueHypDenseRecomp\%$ & $\qaNineBMusiqueHypDenseSt$ / $\qaNineBMusiqueHypDenseOp$ \\
-                      & \texttt{HYPIC-LowRank16 (32)}     & $\qaNineBMusiqueHypLrFOne$ [$\qaNineBMusiqueHypLrCiLo, \qaNineBMusiqueHypLrCiHi$] & $\qaNineBMusiqueHypLrAgree$ & $\qaNineBMusiqueHypLrKl$ ($\qaNineBMusiqueHypLrKlMed$) & $\qaNineBMusiqueHypLrJsd$ & $\qaNineBMusiqueHypLrRecomp\%$ & $\qaNineBMusiqueHypLrSt$ / $\qaNineBMusiqueHypLrOp$ \\
-                      & \texttt{EntryProbe-GDN (15\%)}    & $\qaNineBMusiqueCbGdnFOne$ [$\qaNineBMusiqueCbGdnCiLo, \qaNineBMusiqueCbGdnCiHi$] & $\qaNineBMusiqueCbGdnAgree$ & $\qaNineBMusiqueCbGdnKl$ ($\qaNineBMusiqueCbGdnKlMed$) & $\qaNineBMusiqueCbGdnJsd$ & $\qaNineBMusiqueCbGdnRecomp\%$ & $\qaNineBMusiqueCbGdnSt$ / $\qaNineBMusiqueCbGdnOp$ \\
-                      & \texttt{QuerySelect-GDN (15\%)}   & $\qaNineBMusiqueQsGdnFifteenFOne$ [$\qaNineBMusiqueQsGdnFifteenCiLo, \qaNineBMusiqueQsGdnFifteenCiHi$] & $\qaNineBMusiqueQsGdnFifteenAgree$ & $\qaNineBMusiqueQsGdnFifteenKl$ ($\qaNineBMusiqueQsGdnFifteenKlMed$) & $\qaNineBMusiqueQsGdnFifteenJsd$ & $\qaNineBMusiqueQsGdnFifteenRecomp\%$ & $\qaNineBMusiqueQsGdnFifteenSt$ / $\qaNineBMusiqueQsGdnFifteenOp$ \\
-                      & \texttt{QuerySelect-GDN (25\%)}   & $\qaNineBMusiqueQsGdnTwentyFiveFOne$ [$\qaNineBMusiqueQsGdnTwentyFiveCiLo, \qaNineBMusiqueQsGdnTwentyFiveCiHi$] & $\qaNineBMusiqueQsGdnTwentyFiveAgree$ & $\qaNineBMusiqueQsGdnTwentyFiveKl$ ($\qaNineBMusiqueQsGdnTwentyFiveKlMed$) & $\qaNineBMusiqueQsGdnTwentyFiveJsd$ & $\qaNineBMusiqueQsGdnTwentyFiveRecomp\%$ & $\qaNineBMusiqueQsGdnTwentyFiveSt$ / $\qaNineBMusiqueQsGdnTwentyFiveOp$ \\
+    \texttt{MuSiQue}& \texttt{Full-Prefill}           & $\qaNineBMusiqueFullFOne$ [$\qaNineBMusiqueFullCiLo,\qaNineBMusiqueFullCiHi$] & $\qaNineBMusiqueFullAgree$ & $0.000$ ($0.000$) & $0.000$ & $100.0\%$ & $0.00$/$0.00$ \\
+                    & \texttt{Exit-Overw.+Seam (32)}  & $\qaNineBMusiqueLinKvSeamFOne$ [$\qaNineBMusiqueLinKvSeamCiLo,\qaNineBMusiqueLinKvSeamCiHi$] & $\qaNineBMusiqueLinKvSeamAgree$ & $\qaNineBMusiqueLinKvSeamKl$ ($\qaNineBMusiqueLinKvSeamKlMed$) & $\qaNineBMusiqueLinKvSeamJsd$ & $\qaNineBMusiqueLinKvSeamRecomp\%$ & $\qaNineBMusiqueLinKvSeamSt$/$0.00$ \\
+                    & \texttt{HYPIC-Dense (32)}       & $\qaNineBMusiqueHypDenseFOne$ [$\qaNineBMusiqueHypDenseCiLo,\qaNineBMusiqueHypDenseCiHi$] & $\qaNineBMusiqueHypDenseAgree$ & $\qaNineBMusiqueHypDenseKl$ ($\qaNineBMusiqueHypDenseKlMed$) & $\qaNineBMusiqueHypDenseJsd$ & $\qaNineBMusiqueHypDenseRecomp\%$ & $\qaNineBMusiqueHypDenseSt$/$\qaNineBMusiqueHypDenseOp$ \\
+                    & \texttt{HYPIC-LR16 (32)}        & $\qaNineBMusiqueHypLrFOne$ [$\qaNineBMusiqueHypLrCiLo,\qaNineBMusiqueHypLrCiHi$] & $\qaNineBMusiqueHypLrAgree$ & $\qaNineBMusiqueHypLrKl$ ($\qaNineBMusiqueHypLrKlMed$) & $\qaNineBMusiqueHypLrJsd$ & $\qaNineBMusiqueHypLrRecomp\%$ & $\qaNineBMusiqueHypLrSt$/$\qaNineBMusiqueHypLrOp$ \\
+                    & \texttt{EntryProbe-GDN (15\%)}  & $\qaNineBMusiqueCbGdnFOne$ [$\qaNineBMusiqueCbGdnCiLo,\qaNineBMusiqueCbGdnCiHi$] & $\qaNineBMusiqueCbGdnAgree$ & $\qaNineBMusiqueCbGdnKl$ ($\qaNineBMusiqueCbGdnKlMed$) & $\qaNineBMusiqueCbGdnJsd$ & $\qaNineBMusiqueCbGdnRecomp\%$ & $\qaNineBMusiqueCbGdnSt$/$\qaNineBMusiqueCbGdnOp$ \\
+                    & \texttt{QuerySelect-GDN (15\%)} & $\qaNineBMusiqueQsGdnFifteenFOne$ [$\qaNineBMusiqueQsGdnFifteenCiLo,\qaNineBMusiqueQsGdnFifteenCiHi$] & $\qaNineBMusiqueQsGdnFifteenAgree$ & $\qaNineBMusiqueQsGdnFifteenKl$ ($\qaNineBMusiqueQsGdnFifteenKlMed$) & $\qaNineBMusiqueQsGdnFifteenJsd$ & $\qaNineBMusiqueQsGdnFifteenRecomp\%$ & $\qaNineBMusiqueQsGdnFifteenSt$/$\qaNineBMusiqueQsGdnFifteenOp$ \\
+                    & \texttt{QuerySelect-GDN (25\%)} & $\qaNineBMusiqueQsGdnTwentyFiveFOne$ [$\qaNineBMusiqueQsGdnTwentyFiveCiLo,\qaNineBMusiqueQsGdnTwentyFiveCiHi$] & $\qaNineBMusiqueQsGdnTwentyFiveAgree$ & $\qaNineBMusiqueQsGdnTwentyFiveKl$ ($\qaNineBMusiqueQsGdnTwentyFiveKlMed$) & $\qaNineBMusiqueQsGdnTwentyFiveJsd$ & $\qaNineBMusiqueQsGdnTwentyFiveRecomp\%$ & $\qaNineBMusiqueQsGdnTwentyFiveSt$/$\qaNineBMusiqueQsGdnTwentyFiveOp$ \\
     \bottomrule
   \end{tabular}
 \end{table}
@@ -616,29 +539,29 @@ Tables~\ref{tab:exp2_4b}--\ref{tab:exp2_pure} give F1 with $95\%$ bootstrap inte
   \centering
   \caption{\textbf{Wide Seam trails query selection on MuSiQue.} Pure Qwen3-4B, \texttt{bfloat16} on \expTwoGpu{}, $N{=}60$ per split.}
   \label{tab:exp2_pure}
-  \footnotesize
-  \setlength{\tabcolsep}{3.6pt}
+  \scriptsize
+  \setlength{\tabcolsep}{2.4pt}
   \begin{tabular}{@{}llccccc@{}}
     \toprule
-    \textbf{Dataset} & \textbf{Arm} & \textbf{QA F1 [95\% CI]} & \textbf{Agree} & \textbf{KL (med)} & \textbf{JSD} & \textbf{Refr.} \\
+    \textbf{Split} & \textbf{Arm} & \textbf{QA F1 [95\% CI]} & \textbf{Agr.} & \textbf{KL (med)} & \textbf{JSD} & \textbf{Refr.} \\
     \midrule
-    \texttt{HotpotQA} & \texttt{Full-Prefill}           & $\qaPureFourBHotpotFullFOne$ [$\qaPureFourBHotpotFullCiLo, \qaPureFourBHotpotFullCiHi$] & $\qaPureFourBHotpotFullAgree$ & $0.000$ ($0.000$) & $0.000$ & $100.0\%$ \\
-                      & \texttt{Seam ($w{=}32$)}        & $\qaPureFourBHotpotEpicSeamFOne$ [$\qaPureFourBHotpotEpicSeamCiLo, \qaPureFourBHotpotEpicSeamCiHi$] & $\qaPureFourBHotpotEpicSeamAgree$ & $\qaPureFourBHotpotEpicSeamKl$ ($\qaPureFourBHotpotEpicSeamKlMed$) & $\qaPureFourBHotpotEpicSeamJsd$ & $\qaPureFourBHotpotEpicSeamRecomp\%$ \\
-                      & \texttt{Wide Seam (15\%)}       & $\qaPureFourBHotpotEpicWideFOne$ [$\qaPureFourBHotpotEpicWideCiLo, \qaPureFourBHotpotEpicWideCiHi$] & $\qaPureFourBHotpotEpicWideAgree$ & $\qaPureFourBHotpotEpicWideKl$ ($\qaPureFourBHotpotEpicWideKlMed$) & $\qaPureFourBHotpotEpicWideJsd$ & $\qaPureFourBHotpotEpicWideRecomp\%$ \\
-                      & \texttt{EntryProbe-Page (15\%)} & $\qaPureFourBHotpotCbPageFOne$ [$\qaPureFourBHotpotCbPageCiLo, \qaPureFourBHotpotCbPageCiHi$] & $\qaPureFourBHotpotCbPageAgree$ & $\qaPureFourBHotpotCbPageKl$ ($\qaPureFourBHotpotCbPageKlMed$) & $\qaPureFourBHotpotCbPageJsd$ & $\qaPureFourBHotpotCbPageRecomp\%$ \\
-                      & \texttt{QuerySelect-Page (15\%)}& $\qaPureFourBHotpotQsPageFifteenFOne$ [$\qaPureFourBHotpotQsPageFifteenCiLo, \qaPureFourBHotpotQsPageFifteenCiHi$] & $\qaPureFourBHotpotQsPageFifteenAgree$ & $\qaPureFourBHotpotQsPageFifteenKl$ ($\qaPureFourBHotpotQsPageFifteenKlMed$) & $\qaPureFourBHotpotQsPageFifteenJsd$ & $\qaPureFourBHotpotQsPageFifteenRecomp\%$ \\
+    \texttt{Hotpot} & \texttt{Full-Prefill}           & $\qaPureFourBHotpotFullFOne$ [$\qaPureFourBHotpotFullCiLo,\qaPureFourBHotpotFullCiHi$] & $\qaPureFourBHotpotFullAgree$ & $0.000$ ($0.000$) & $0.000$ & $100.0\%$ \\
+                    & \texttt{Seam ($w{=}32$)}        & $\qaPureFourBHotpotEpicSeamFOne$ [$\qaPureFourBHotpotEpicSeamCiLo,\qaPureFourBHotpotEpicSeamCiHi$] & $\qaPureFourBHotpotEpicSeamAgree$ & $\qaPureFourBHotpotEpicSeamKl$ ($\qaPureFourBHotpotEpicSeamKlMed$) & $\qaPureFourBHotpotEpicSeamJsd$ & $\qaPureFourBHotpotEpicSeamRecomp\%$ \\
+                    & \texttt{Wide Seam (15\%)}       & $\qaPureFourBHotpotEpicWideFOne$ [$\qaPureFourBHotpotEpicWideCiLo,\qaPureFourBHotpotEpicWideCiHi$] & $\qaPureFourBHotpotEpicWideAgree$ & $\qaPureFourBHotpotEpicWideKl$ ($\qaPureFourBHotpotEpicWideKlMed$) & $\qaPureFourBHotpotEpicWideJsd$ & $\qaPureFourBHotpotEpicWideRecomp\%$ \\
+                    & \texttt{EntryProbe-Page (15\%)} & $\qaPureFourBHotpotCbPageFOne$ [$\qaPureFourBHotpotCbPageCiLo,\qaPureFourBHotpotCbPageCiHi$] & $\qaPureFourBHotpotCbPageAgree$ & $\qaPureFourBHotpotCbPageKl$ ($\qaPureFourBHotpotCbPageKlMed$) & $\qaPureFourBHotpotCbPageJsd$ & $\qaPureFourBHotpotCbPageRecomp\%$ \\
+                    & \texttt{QuerySelect-Page (15\%)}& $\qaPureFourBHotpotQsPageFifteenFOne$ [$\qaPureFourBHotpotQsPageFifteenCiLo,\qaPureFourBHotpotQsPageFifteenCiHi$] & $\qaPureFourBHotpotQsPageFifteenAgree$ & $\qaPureFourBHotpotQsPageFifteenKl$ ($\qaPureFourBHotpotQsPageFifteenKlMed$) & $\qaPureFourBHotpotQsPageFifteenJsd$ & $\qaPureFourBHotpotQsPageFifteenRecomp\%$ \\
     \midrule
-    \texttt{2WikiMQA} & \texttt{Full-Prefill}           & $\qaPureFourBTwoWikiFullFOne$ [$\qaPureFourBTwoWikiFullCiLo, \qaPureFourBTwoWikiFullCiHi$] & $\qaPureFourBTwoWikiFullAgree$ & $0.000$ ($0.000$) & $0.000$ & $100.0\%$ \\
-                      & \texttt{Seam ($w{=}32$)}        & $\qaPureFourBTwoWikiEpicSeamFOne$ [$\qaPureFourBTwoWikiEpicSeamCiLo, \qaPureFourBTwoWikiEpicSeamCiHi$] & $\qaPureFourBTwoWikiEpicSeamAgree$ & $\qaPureFourBTwoWikiEpicSeamKl$ ($\qaPureFourBTwoWikiEpicSeamKlMed$) & $\qaPureFourBTwoWikiEpicSeamJsd$ & $\qaPureFourBTwoWikiEpicSeamRecomp\%$ \\
-                      & \texttt{Wide Seam (15\%)}       & $\qaPureFourBTwoWikiEpicWideFOne$ [$\qaPureFourBTwoWikiEpicWideCiLo, \qaPureFourBTwoWikiEpicWideCiHi$] & $\qaPureFourBTwoWikiEpicWideAgree$ & $\qaPureFourBTwoWikiEpicWideKl$ ($\qaPureFourBTwoWikiEpicWideKlMed$) & $\qaPureFourBTwoWikiEpicWideJsd$ & $\qaPureFourBTwoWikiEpicWideRecomp\%$ \\
-                      & \texttt{EntryProbe-Page (15\%)} & $\qaPureFourBTwoWikiCbPageFOne$ [$\qaPureFourBTwoWikiCbPageCiLo, \qaPureFourBTwoWikiCbPageCiHi$] & $\qaPureFourBTwoWikiCbPageAgree$ & $\qaPureFourBTwoWikiCbPageKl$ ($\qaPureFourBTwoWikiCbPageKlMed$) & $\qaPureFourBTwoWikiCbPageJsd$ & $\qaPureFourBTwoWikiCbPageRecomp\%$ \\
-                      & \texttt{QuerySelect-Page (15\%)}& $\qaPureFourBTwoWikiQsPageFifteenFOne$ [$\qaPureFourBTwoWikiQsPageFifteenCiLo, \qaPureFourBTwoWikiQsPageFifteenCiHi$] & $\qaPureFourBTwoWikiQsPageFifteenAgree$ & $\qaPureFourBTwoWikiQsPageFifteenKl$ ($\qaPureFourBTwoWikiQsPageFifteenKlMed$) & $\qaPureFourBTwoWikiQsPageFifteenJsd$ & $\qaPureFourBTwoWikiQsPageFifteenRecomp\%$ \\
+    \texttt{2Wiki}  & \texttt{Full-Prefill}           & $\qaPureFourBTwoWikiFullFOne$ [$\qaPureFourBTwoWikiFullCiLo,\qaPureFourBTwoWikiFullCiHi$] & $\qaPureFourBTwoWikiFullAgree$ & $0.000$ ($0.000$) & $0.000$ & $100.0\%$ \\
+                    & \texttt{Seam ($w{=}32$)}        & $\qaPureFourBTwoWikiEpicSeamFOne$ [$\qaPureFourBTwoWikiEpicSeamCiLo,\qaPureFourBTwoWikiEpicSeamCiHi$] & $\qaPureFourBTwoWikiEpicSeamAgree$ & $\qaPureFourBTwoWikiEpicSeamKl$ ($\qaPureFourBTwoWikiEpicSeamKlMed$) & $\qaPureFourBTwoWikiEpicSeamJsd$ & $\qaPureFourBTwoWikiEpicSeamRecomp\%$ \\
+                    & \texttt{Wide Seam (15\%)}       & $\qaPureFourBTwoWikiEpicWideFOne$ [$\qaPureFourBTwoWikiEpicWideCiLo,\qaPureFourBTwoWikiEpicWideCiHi$] & $\qaPureFourBTwoWikiEpicWideAgree$ & $\qaPureFourBTwoWikiEpicWideKl$ ($\qaPureFourBTwoWikiEpicWideKlMed$) & $\qaPureFourBTwoWikiEpicWideJsd$ & $\qaPureFourBTwoWikiEpicWideRecomp\%$ \\
+                    & \texttt{EntryProbe-Page (15\%)} & $\qaPureFourBTwoWikiCbPageFOne$ [$\qaPureFourBTwoWikiCbPageCiLo,\qaPureFourBTwoWikiCbPageCiHi$] & $\qaPureFourBTwoWikiCbPageAgree$ & $\qaPureFourBTwoWikiCbPageKl$ ($\qaPureFourBTwoWikiCbPageKlMed$) & $\qaPureFourBTwoWikiCbPageJsd$ & $\qaPureFourBTwoWikiCbPageRecomp\%$ \\
+                    & \texttt{QuerySelect-Page (15\%)}& $\qaPureFourBTwoWikiQsPageFifteenFOne$ [$\qaPureFourBTwoWikiQsPageFifteenCiLo,\qaPureFourBTwoWikiQsPageFifteenCiHi$] & $\qaPureFourBTwoWikiQsPageFifteenAgree$ & $\qaPureFourBTwoWikiQsPageFifteenKl$ ($\qaPureFourBTwoWikiQsPageFifteenKlMed$) & $\qaPureFourBTwoWikiQsPageFifteenJsd$ & $\qaPureFourBTwoWikiQsPageFifteenRecomp\%$ \\
     \midrule
-    \texttt{MuSiQue}  & \texttt{Full-Prefill}           & $\qaPureFourBMusiqueFullFOne$ [$\qaPureFourBMusiqueFullCiLo, \qaPureFourBMusiqueFullCiHi$] & $\qaPureFourBMusiqueFullAgree$ & $0.000$ ($0.000$) & $0.000$ & $100.0\%$ \\
-                      & \texttt{Seam ($w{=}32$)}        & $\qaPureFourBMusiqueEpicSeamFOne$ [$\qaPureFourBMusiqueEpicSeamCiLo, \qaPureFourBMusiqueEpicSeamCiHi$] & $\qaPureFourBMusiqueEpicSeamAgree$ & $\qaPureFourBMusiqueEpicSeamKl$ ($\qaPureFourBMusiqueEpicSeamKlMed$) & $\qaPureFourBMusiqueEpicSeamJsd$ & $\qaPureFourBMusiqueEpicSeamRecomp\%$ \\
-                      & \texttt{Wide Seam (15\%)}       & $\qaPureFourBMusiqueEpicWideFOne$ [$\qaPureFourBMusiqueEpicWideCiLo, \qaPureFourBMusiqueEpicWideCiHi$] & $\qaPureFourBMusiqueEpicWideAgree$ & $\qaPureFourBMusiqueEpicWideKl$ ($\qaPureFourBMusiqueEpicWideKlMed$) & $\qaPureFourBMusiqueEpicWideJsd$ & $\qaPureFourBMusiqueEpicWideRecomp\%$ \\
-                      & \texttt{EntryProbe-Page (15\%)} & $\qaPureFourBMusiqueCbPageFOne$ [$\qaPureFourBMusiqueCbPageCiLo, \qaPureFourBMusiqueCbPageCiHi$] & $\qaPureFourBMusiqueCbPageAgree$ & $\qaPureFourBMusiqueCbPageKl$ ($\qaPureFourBMusiqueCbPageKlMed$) & $\qaPureFourBMusiqueCbPageJsd$ & $\qaPureFourBMusiqueCbPageRecomp\%$ \\
-                      & \texttt{QuerySelect-Page (15\%)}& $\qaPureFourBMusiqueQsPageFifteenFOne$ [$\qaPureFourBMusiqueQsPageFifteenCiLo, \qaPureFourBMusiqueQsPageFifteenCiHi$] & $\qaPureFourBMusiqueQsPageFifteenAgree$ & $\qaPureFourBMusiqueQsPageFifteenKl$ ($\qaPureFourBMusiqueQsPageFifteenKlMed$) & $\qaPureFourBMusiqueQsPageFifteenJsd$ & $\qaPureFourBMusiqueQsPageFifteenRecomp\%$ \\
+    \texttt{MuSiQue}& \texttt{Full-Prefill}           & $\qaPureFourBMusiqueFullFOne$ [$\qaPureFourBMusiqueFullCiLo,\qaPureFourBMusiqueFullCiHi$] & $\qaPureFourBMusiqueFullAgree$ & $0.000$ ($0.000$) & $0.000$ & $100.0\%$ \\
+                    & \texttt{Seam ($w{=}32$)}        & $\qaPureFourBMusiqueEpicSeamFOne$ [$\qaPureFourBMusiqueEpicSeamCiLo,\qaPureFourBMusiqueEpicSeamCiHi$] & $\qaPureFourBMusiqueEpicSeamAgree$ & $\qaPureFourBMusiqueEpicSeamKl$ ($\qaPureFourBMusiqueEpicSeamKlMed$) & $\qaPureFourBMusiqueEpicSeamJsd$ & $\qaPureFourBMusiqueEpicSeamRecomp\%$ \\
+                    & \texttt{Wide Seam (15\%)}       & $\qaPureFourBMusiqueEpicWideFOne$ [$\qaPureFourBMusiqueEpicWideCiLo,\qaPureFourBMusiqueEpicWideCiHi$] & $\qaPureFourBMusiqueEpicWideAgree$ & $\qaPureFourBMusiqueEpicWideKl$ ($\qaPureFourBMusiqueEpicWideKlMed$) & $\qaPureFourBMusiqueEpicWideJsd$ & $\qaPureFourBMusiqueEpicWideRecomp\%$ \\
+                    & \texttt{EntryProbe-Page (15\%)} & $\qaPureFourBMusiqueCbPageFOne$ [$\qaPureFourBMusiqueCbPageCiLo,\qaPureFourBMusiqueCbPageCiHi$] & $\qaPureFourBMusiqueCbPageAgree$ & $\qaPureFourBMusiqueCbPageKl$ ($\qaPureFourBMusiqueCbPageKlMed$) & $\qaPureFourBMusiqueCbPageJsd$ & $\qaPureFourBMusiqueCbPageRecomp\%$ \\
+                    & \texttt{QuerySelect-Page (15\%)}& $\qaPureFourBMusiqueQsPageFifteenFOne$ [$\qaPureFourBMusiqueQsPageFifteenCiLo,\qaPureFourBMusiqueQsPageFifteenCiHi$] & $\qaPureFourBMusiqueQsPageFifteenAgree$ & $\qaPureFourBMusiqueQsPageFifteenKl$ ($\qaPureFourBMusiqueQsPageFifteenKlMed$) & $\qaPureFourBMusiqueQsPageFifteenJsd$ & $\qaPureFourBMusiqueQsPageFifteenRecomp\%$ \\
     \bottomrule
   \end{tabular}
 \end{table}
@@ -737,8 +660,8 @@ Overwrite caches KV, exits, convolution buffers and centroids without $P$. HYPIC
 \noindent\textbf{Offline medians.}
 Compiling overwrite, LR16 tails and LR16 pages costs \tmFourBCompLinKvMs{}, \tmFourBCompHypMs{} and \tmFourBCompPageMs{}~ms on 4B, and \tmNineBCompLinKvMs{}, \tmNineBCompHypMs{} and \tmNineBCompPageMs{}~ms on 9B. Pure Qwen3-4B pages take \tmPureFourBCompPageMs{}~ms.
 
-\noindent\textbf{Median differences.}
-Before table rounding, LR16 takes $6.1$~ms or $1.4\%$ longer than overwrite with a seam on 9B, and $2.3$~ms or $0.5\%$ longer on 4B. Repeat-level uncertainty is unknown. Idealized 9B break-even requires $34$ uses for overwrite and $103$ for LR16.
+\noindent\textbf{Median differences and unverified overhead hypotheses.}
+Before table rounding, LR16 takes $6.1$~ms or $1.4\%$ longer than overwrite with a seam on 9B, and $2.3$~ms or $0.5\%$ longer on 4B. Repeat-level uncertainty is unknown. Idealized 9B break-even requires $34$ uses for overwrite and $103$ for LR16. On the reconstructed $N{=}25$ HotpotQA subset, 9B LR16 leads overwrite ($\qaNineBHpSubHypLrFOne$ vs.\ $\qaNineBHpSubLinKvSeamFOne$), reversing on all $60$ ($\qaNineBHotpotHypLrFOne$ vs.\ $\qaNineBHotpotLinKvSeamFOne$). Possible causes of eager slowdown include dense four-dimensional offset masks on nonempty \texttt{DynamicCache}, SDPA fast-path fallback, repeated \texttt{torch.cat} copies, and per-page \texttt{.item()} synchronization in reference GDN loops; none is tested without CUDA traces.
 
 \subsection{Withdrawn Result and Protocol Changes}
 \label{app:protocol}
@@ -762,10 +685,9 @@ Git cannot verify a pre-run freeze. We treat pooled and split comparisons as exp
 \subsection{Artifact Manifest and Reproducibility}
 \label{app:manifest}
 
-\noindent\textbf{The 16 files in \nolinkurl{experiments/results/} include a geometry manifest.}
-It records split token and page counts for LongBench snapshot \texttt{\lbSnapshotRev}.
-
 {\small\raggedright
+\noindent\textbf{The 16 files in \nolinkurl{experiments/results/} include a geometry manifest} recording split token and page counts for LongBench snapshot \nolinkurl{\lbSnapshotRev}.
+
 \noindent\textbf{Active \texttt{bfloat16} v2 logs and geometry.}
 \nolinkurl{gate1_h100_bf16.json}, \nolinkurl{exp1_v2_h100_bf16.json}, \nolinkurl{exp2_v2_h100_bf16.json}, \nolinkurl{exp3_v2_h100_timing.json}, \nolinkurl{exp2_geometry_manifest.json}.
 
@@ -775,29 +697,27 @@ It records split token and page counts for LongBench snapshot \texttt{\lbSnapsho
 \nolinkurl{exp2_v2_Qwen3.5-9B-bf16.json}, \nolinkurl{exp2_v2_Qwen3.5-9B-bf16_rows.jsonl}.
 
 \noindent\textbf{Archival 4-bit MLX logs \citep{hannun2023mlx}.}
-We retain these for transparency and exclude cross-device comparisons from the main claims.
+We retain these for transparency and exclude cross-device comparisons from the main claims:
 \nolinkurl{exp1_drift_and_compression.json}, \nolinkurl{exp1_systems_security.json}, \nolinkurl{exp2_hybrid_pareto_v0_raw.json}, \nolinkurl{exp2_hybrid_pareto.json}, \nolinkurl{exp2_longbench_hybrid_pic.json}.
 \par}
 
-{\small
-\begin{tabbing}
-\hspace{0.53\linewidth}\=\kill
-\textbf{Original JSON/JSONL key}\>\textbf{Paper label}\\
-\texttt{Causal-BlockAttn-Only}\>\texttt{IsolatedKV-Splice}\\
-\texttt{Causal-ResetGDN-Only}\>\texttt{ResetGDN}\\
-\texttt{LinearKV (w=0)}\>\texttt{Exit-Overwrite ($w{=}0$)}\\
-\texttt{LinearKV + Seam (w=32)}\>\texttt{Exit-Overwrite+Seam (32)}\\
-\texttt{CacheBlend-style Page (15\%)}\>\texttt{EntryProbe-Page (15\%)}\\
-\texttt{CacheBlend-style + GDN (15\%)}\>\texttt{EntryProbe-GDN (15\%)}\\
-\texttt{CacheBlend-style NoGDN (15\%)}\>\texttt{EntryProbe-NoGDN (15\%)}\\
-\texttt{EPIC-style Seam (w=32)}\>\texttt{Seam ($w{=}32$)}\\
-\texttt{EPIC-style Wide Seam (15\%)}\>\texttt{Wide Seam (15\%)}
-\end{tabbing}}
+\noindent{\scriptsize
+\renewcommand{\arraystretch}{0.95}
+\begin{tabular}{@{}ll@{}}
+\textbf{Original JSON/JSONL key} & \textbf{Appendix code label} \\
+\texttt{Causal-BlockAttn-Only} & \texttt{IsolatedKV-Splice} \\
+\texttt{Causal-ResetGDN-Only} & \texttt{ResetGDN} \\
+\texttt{LinearKV (w=0)} & \texttt{Exit-Overwrite ($w{=}0$)} \\
+\texttt{LinearKV + Seam (w=32)} & \texttt{Exit-Overwrite+Seam (32)} \\
+\texttt{CacheBlend-style Page (15\%)} & \texttt{EntryProbe-Page (15\%)} \\
+\texttt{CacheBlend-style + GDN (15\%)} & \texttt{EntryProbe-GDN (15\%)} \\
+\texttt{CacheBlend-style NoGDN (15\%)} & \texttt{EntryProbe-NoGDN (15\%)} \\
+\texttt{EPIC-style Seam (w=32)} & \texttt{Seam ($w{=}32$)} \\
+\texttt{EPIC-style Wide Seam (15\%)} & \texttt{Wide Seam (15\%)} \\
+\end{tabular}}
 
 \noindent\textbf{AI-assistance disclosure.}
-LLM coding agents helped with code, plots and manuscript revisions. We ran tests and experiments on hardware with greedy decoding and fixed analysis seeds. GPU kernels and timings are not bit-deterministic.
-
-Post-hoc checks recomputed F1, \texttt{Agree-F1}, paired tests and token and storage geometry from JSONL and the manifest. Aggregate KL and JSD, spectral energies and \texttt{Exp3} quantiles come directly from the primary JSON logs.
+LLM coding agents helped with code, plots, and manuscript revisions. We ran tests and experiments on hardware with greedy decoding and fixed analysis seeds; GPU kernels and timings are not bit-deterministic. Post-hoc checks recomputed F1, \texttt{Agree-F1}, paired tests, and token and storage geometry from JSONL and the manifest; aggregate KL and JSD, spectral energies, and \texttt{Exp3} quantiles come directly from the primary JSON logs.
 
 \ifdefined\BuildAnonymous
 \noindent\textbf{Reproducibility.} Anonymized code, unit tests, redacted protocol notes, and primary JSON/JSONL logs appear in the supplement.

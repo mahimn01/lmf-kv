@@ -1,7 +1,7 @@
 # What Limits Affine State Compression in Hybrid Context Caches? (`lmf-kv`)
 
 **Author:** Mahimn Patel (University of Toronto)  
-**Working Paper:** [`paper/main_preprint.pdf`](paper/main_preprint.pdf)  
+**Working Paper:** [`paper/main_preprint.pdf`](paper/main_preprint.pdf) *(ICLR 2027 format; main text $\le 8$ pages + references & appendices)*  
 **Hardware & Stack:** Unquantized `bfloat16` PyTorch (`torch>=2.6`, `transformers>=5.27`, SDPA) on NVIDIA H100 80GB HBM3 (`Exp1` ran on NVIDIA H200 in identical `bfloat16`), evaluated across **`Qwen/Qwen3.5-4B`**, **`Qwen/Qwen3.5-9B`** (32-layer 3:1 `GatedDeltaNet`--RoPE hybrids), and **`Qwen/Qwen3-4B`** (36-layer pure-Transformer control) on permuted `LongBench` (snapshot `5e628be450b7e67fb7ae6e201bd6d8f7056f7672`) **`HotpotQA`**, **`2WikiMultihopQA`**, and **`MuSiQue`** (`N = 60`/split, `180` queries/model, `540` end-to-end model--query cases; `300` cache-substitution diagnostics; `200` `2Wiki` profiling passages).
 
 ---
@@ -33,7 +33,7 @@
 
 ## 2. Pooled `LongBench` Summary (`N = 180` / Model, Unquantized `bfloat16`)
 
-`Pool F1`, `Agree-F1` (token-overlap F1 vs. `Full-Prefill`, not exact match), and `Mean KL` are pooled directly from four-decimal JSONL rows (`N = 180`; full-precision rescoring leaves all 32 displayed pooled F1 and `Agree-F1` means unchanged). `GDN*` is the equal-weight macro-average of active logical GDN payload across splits: for `HYPIC` and page arms it omits first-passage exit state $S$ (see Paper Table 3 for fixed-$d_0$ and arbitrary-order like-for-like totals; token-weighted `9B` `HYPIC-LR16` is `12.03` vs. `13.54` macro-average, `HYPIC-Dense` is `39.34` vs. `44.18`), whereas `Exit-Overwrite` controls already include every passage's `24 MiB` `bf16` exit state $S$ + `Conv1d` (`22.80` macro mean).
+`Pool F1`, `Agree-F1` (token-overlap F1 vs. `Full-Prefill`, not exact match), and `Mean KL` are pooled directly from four-decimal JSONL rows (`N = 180`; full-precision rescoring leaves all 32 displayed pooled F1 and `Agree-F1` means unchanged). `GDN*` is the equal-weight macro-average of active logical GDN payload across splits: for `HYPIC` and page arms it omits first-passage exit state $S$ (see Paper Table 1 for fixed-$d_0$ and arbitrary-order like-for-like totals; token-weighted `9B` `HYPIC-LR16` is `12.03` vs. `13.54` macro-average, `HYPIC-Dense` is `39.34` vs. `44.18`), whereas `Exit-Overwrite` controls already include every passage's `24 MiB` `bf16` exit state $S$ + `Conv1d` (`22.80` macro mean).
 
 | Model | Method | Hotpot F1 | 2Wiki F1 | MuSiQue F1 | Pool F1 | Agree-F1 | Mean KL | GDN* (MiB/1k) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
