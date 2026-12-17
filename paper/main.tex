@@ -15,11 +15,13 @@
 \maketitle
 
 \begin{abstract}
-Reordering passages changes both attention key--value (KV) pairs and incoming recurrent states, complicating position-independent context caching in hybrid language models.
-We evaluate unquantized \texttt{bfloat16} Qwen3.5-4B and Qwen3.5-9B hybrids alongside a pure Transformer control (Qwen3-4B) on shuffled passages from LongBench's HotpotQA, 2WikiMultihopQA, and MuSiQue.
-Low-rank \texttt{int8} factorization shrinks recurrent propagators by $\compNineBPgOpCompX\times$--$\compFourBHypOpCompX\times$, leaving additive states and \texttt{Conv1d} buffers at $\compNineBPgStPct\%$ of compressed recurrent page storage on 9B, yet the $\storNineBPoolActiveCompX\times$ reduction in active recurrent storage for 9B passage caches falls to just $\storNineBPoolFullCompX\times$ in total logical storage ($\storNineBPoolHypDenseFullTot \to \storNineBPoolHypLrFullTot$~MiB/1k tokens, $-\storNineBPoolFullSavePct\%$) once both designs include attention KV and document exit states for arbitrary ordering.
-On the 4B hybrid, passage transport beats our local seam-then-overwrite control in pooled F1, while on 9B, refreshing interior pages at a $25\%$ budget ($\approx\qaNineBQsTwentyFiveTotTokVsSeamX\times$ the total tokens recomputed with $32$-token seams) beats the control and low-rank transport without a significant gain over dense transport, with 2WikiMultihopQA accounting for $\qaNineBGapTwoWikiSharePct\%$ of the remaining gap to full prefill.
-In eager PyTorch on an H100, even exact first-document prefix caching is slower than single-call full prefill, and no timed method reduces latency at matched quality.
+Reordering passages changes both attention key--value (KV) pairs and incoming recurrent states, complicating position-independent context caching in hybrid models.
+We evaluate unquantized \texttt{bfloat16} \mbox{Qwen3.5-4B} and \mbox{Qwen3.5-9B} hybrids and a pure Transformer control (\mbox{Qwen3-4B}), measuring storage, pooled F1 on shuffled HotpotQA, \mbox{2WikiMultihopQA}, and MuSiQue passages, and eager H100 latency on HotpotQA.
+Low-rank \texttt{int8} factorization shrinks recurrent transition matrices (propagators) by $\compNineBPgOpCompX\times$--$\compFourBHypOpCompX\times$, leaving additive states and convolution buffers at $\compNineBPgStPct\%$ of compressed 9B recurrent page storage.
+Once dense and compressed 9B passage caches include attention KV and every document's exit state, $\storNineBPoolActiveCompX\times$ compression of active recurrent storage falls to $\storNineBPoolFullCompX\times$ for total logical storage ($\storNineBPoolHypDenseFullTot$ to $\storNineBPoolHypLrFullTot$~MiB/1k tokens, $-\storNineBPoolFullSavePct\%$).
+On the 4B hybrid, passage transport beats our local seam-then-overwrite control, while on 9B, refreshing interior pages with a $25\%$ token budget significantly outperforms low-rank but not dense transport.
+Despite recomputing $\approx\qaNineBQsTwentyFiveTotTokVsSeamX\times$ as many tokens as $32$-token seams, page refresh trails full prefill, with \mbox{2WikiMultihopQA} accounting for $\qaNineBGapTwoWikiSharePct\%$ of the F1 gap.
+No timed method turns fewer recomputed tokens into a matched-quality speedup in eager PyTorch, where even exact first-document prefix hits trail single-call full prefill.
 \end{abstract}
 
 \section{Introduction}
@@ -375,7 +377,7 @@ Table~\ref{tab:gate1} reports our numerical check on unquantized \texttt{bfloat1
 
 \begin{table}[h]
   \centering
-  \caption{\textbf{Exploratory \texttt{bfloat16} numerical check (Gate \#1 — failed internal-plan \texttt{Layer-0} $0.001$ and \texttt{4B} match targets).}}
+  \caption{\textbf{Exploratory \texttt{bfloat16} numerical check (Gate \#1---failed internal-plan \texttt{Layer-0} $0.001$ and \texttt{4B} match targets).}}
   \label{tab:gate1}
   \footnotesize
   \setlength{\tabcolsep}{4.6pt}
